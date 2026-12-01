@@ -74,6 +74,7 @@ h1, h2, h3, p { margin: 0; }
 .hcc-source-link { border-color: var(--line); }
 .hcc-source-link > svg:last-child { margin-inline-start: auto; }
 .hcc-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.hcc-main:fullscreen { width: 100%; height: 100%; background: var(--bg); }
 .hcc-pagehead { padding: 24px 27px 16px; display: flex; align-items: center; justify-content: space-between; gap: 15px; }
 .hcc-pagehead h1 { font-size: clamp(25px, 2.35vw, 36px); font-weight: 680; line-height: 1.08; letter-spacing: -.036em; }
 .hcc-pagehead p { color: var(--muted); margin-top: 6px; }

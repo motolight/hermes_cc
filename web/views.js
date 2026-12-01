@@ -476,7 +476,7 @@ function taskButton(ctx, ref, title) {
 // drop out of the route and leave the reader guessing.
 function eventParty(ctx, event, side) {
   const id = side === 'from' ? event.from : event.to;
-  const other = side === 'from' ? event.to : event.from;
+  const other = side === 'from' ? (event.to_id || event.to) : (event.from_id || event.from);
   const typed = side === 'from' ? event.from_id : event.to_id;
   if (typeof typed === 'string' && typed.startsWith('profile:')) return agentName(ctx, typed);
   if (typeof typed === 'string' && typed.startsWith('pi_job:')) {
@@ -485,7 +485,8 @@ function eventParty(ctx, event, side) {
   const named = (side === 'from' ? event.fromName : event.toName) || agentName(ctx, id);
   // agentName echoes an identifier back when no record carries it; a route must not.
   if (named && named !== String(id ?? '')) return named;
-  return partyLabel(ctx, id) || named || (other ? ctx.t('Unassigned', 'Не назначено') : '');
+  const unknown = side === 'from' ? ctx.t('Sender unknown', 'Отправитель неизвестен') : ctx.t('Recipient unspecified', 'Адресат не указан');
+  return partyLabel(ctx, typed || id) || named || (other ? unknown : '');
 }
 
 function eventRoute(ctx, event) {
@@ -817,6 +818,10 @@ function missionView(ctx, filter) {
   const cardList = mode === 'list'
     ? `<div class="hv-mission-list">${shown.map(task => missionCard(ctx, task, tasks.indexOf(task))).join('')}</div>`
     : `<div class="hv-board-scroll"><div class="hv-board hv-board-${width}" id="hv-board" data-board="${ctx.esc(filter.board || '')}" tabindex="0" role="region" aria-label="${ctx.esc(ctx.t('Kanban columns', 'Колонки канбана'))}">${board}</div></div>`;
+  const boardDetail = ctx.data.boardDetail;
+  const notice = boardDetail?.failed ? ctx.t('Board read failed. Showing the available cards.', 'Не удалось прочитать доску. Показаны доступные карточки.')
+    : boardDetail?.pending && !boardDetail.rows ? ctx.t('Loading board cards…', 'Загружаются карточки доски…')
+    : boardDetail?.partial ? ctx.t('Showing the available portion of this board.', 'Показана доступная часть доски.') : '';
   const emptyList = selectedBoard?.total > 0 && !tasks.some(task => task.board === selectedBoard.slug)
     ? empty(ctx, ctx.t('No cards in the current snapshot', 'В текущем снимке нет карточек'), ctx.t('Board totals are available above.', 'Общие счётчики доски доступны выше.'))
     : dataEmpty(ctx, tasks, ctx.t('No Kanban tasks', 'Нет задач в канбане'), ctx.t('Tasks appear here when a Hermes Kanban source is available.', 'Задачи появятся здесь, когда станет доступен источник канбана Hermes.'));
@@ -836,7 +841,8 @@ function missionView(ctx, filter) {
     ${mode === 'columns' ? toggle(ctx, 'showEmpty', ctx.t('Show empty columns', 'Показывать пустые колонки'), filter.showEmpty) : ''}
     ${toggle(ctx, 'showArchived', ctx.t('Show archived tasks', 'Показывать архивные карточки'), filter.showArchived)}
     ${mode === 'columns' && hasCards ? `<div class="hv-board-navigation"><button type="button" data-hv-board-step="-1" aria-controls="hv-board" aria-label="${ctx.esc(ctx.t('Scroll left', 'Прокрутить влево'))}" title="${ctx.esc(ctx.t('Scroll left', 'Прокрутить влево'))}">←</button><button type="button" data-hv-board-step="1" aria-controls="hv-board" aria-label="${ctx.esc(ctx.t('Scroll right', 'Прокрутить вправо'))}" title="${ctx.esc(ctx.t('Scroll right', 'Прокрутить вправо'))}">→</button></div>` : ''}
-    </div>` + (hasCards ? cardList : emptyList), shown.length !== loaded
+    </div>` + (notice ? `<p class="hv-note" role="status">${ctx.esc(notice)}</p>` : '') +
+    (hasCards ? cardList : boardDetail?.pending && !boardDetail.rows ? '' : emptyList), shown.length !== loaded
     ? [countLabel, `${ctx.t('Shown', 'Показано')} ${num(ctx, shown.length)}`].filter(Boolean).join(' · ')
     : countLabel)}</div>`;
 }

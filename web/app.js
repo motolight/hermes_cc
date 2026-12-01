@@ -1,7 +1,7 @@
 import { avatar, esc, icon, relTime, safeHref, statusChip } from './ui.js';
 import { bindGraph, renderGraph } from './graph.js';
 import { bindView, invalidateInspector, openTask, renderView } from './views.js';
-import { emptyData, isAccessDenied, readEmployee, readHistory, readLive, readTaskDetail, readTaskHistory, sidecarError, webuiReturnHref } from './live.js';
+import { emptyData, isAccessDenied, readBoard, readEmployee, readHistory, readLive, readTaskDetail, readTaskHistory, sidecarError, webuiReturnHref } from './live.js';
 import { showEmployeeWork } from './employee.js';
 
 const pages = {
@@ -32,7 +32,7 @@ const RETRY_DELAY = 2000;
 const state = {
   view: 'team', theme: readPref('theme') === 'light' ? 'light' : 'dark',
   lang: readPref('lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en'),
-  demo: demoAllowed, data: emptyData(), filters: {}, histories: new Map(),
+  demo: demoAllowed, data: emptyData(), filters: {}, histories: new Map(), boardDetail: null,
   updated: null, failure: null, expiry: null, polling: false, pending: false, cleanup: null, closed: false, epoch: 0,
 };
 let demoModule;
@@ -60,8 +60,9 @@ function currentRange() {
 }
 
 function canRenderRefresh() {
-  return !inspector.open && !document.fullscreenElement &&
-    !document.activeElement?.matches('input,select,textarea') &&
+  const focus = document.activeElement;
+  const picking = focus?.matches('select') && CSS.supports('selector(select:open)') && focus.matches(':open');
+  return !inspector.open && !picking && !focus?.matches('input,textarea') &&
     !document.querySelector('.hcc-graph-stage.is-panning');
 }
 
@@ -90,10 +91,52 @@ async function loadHistory(range, force = false) {
   return pending;
 }
 
+function selectedBoard() {
+  if (state.view === 'missions') return state.filters.missions?.board;
+  if (state.view === 'team') return state.filters.graph?.board;
+}
+
+function loadSelectedBoard() {
+  const slug = selectedBoard();
+  const board = slug && state.data.boards.find(item => item.slug === slug);
+  if (!board || board.archived || state.demo || state.failure || !state.data.access ||
+      state.data.tasks.filter(task => task.board === slug).length >= board.total) {
+    state.boardDetail = null;
+    return;
+  }
+  const previous = state.boardDetail?.slug === slug ? state.boardDetail : null;
+  if (previous?.pending || previous?.stamp === state.data.at) return;
+  const entry = {slug, stamp: state.data.at, pending: true, rows: previous?.rows};
+  const epoch = state.epoch;
+  state.boardDetail = entry;
+  readBoard(slug).then(result => {
+    entry.rows = result.tasks;
+    entry.partial = result.truncated;
+  }).catch(error => {
+    handleAccessDenial(error, epoch);
+    entry.failed = true;
+  }).finally(() => {
+    entry.pending = false;
+    if (state.closed || state.boardDetail !== entry || selectedBoard() !== slug || state.epoch !== epoch) return;
+    if (canRenderRefresh()) renderContent(true);
+    else state.pending = true;
+  });
+}
+
 const ctx = {
   root: document, t, esc, fmt, icon, avatar, safeHref, detail,
   get lang() { return state.lang; },
-  get data() { return {...state.data, history: state.histories.get(currentRange())?.value || null}; },
+  get data() {
+    const data = state.data;
+    const board = state.boardDetail?.slug === selectedBoard() ? state.boardDetail : null;
+    let tasks = data.tasks;
+    if (board?.rows) {
+      const byId = new Map(tasks.map(task => [task.id, task]));
+      tasks = tasks.filter(task => task.board !== board.slug)
+        .concat(board.rows.map(row => ({...byId.get(row.id), ...row})));
+    }
+    return {...data, tasks, boardDetail: board, history: state.histories.get(currentRange())?.value || null};
+  },
   get demo() { return state.demo; },
   get loading() { return !state.updated && !state.failure; },
   async taskDetail(id) {
@@ -256,6 +299,7 @@ function renderHeader(preserveNavigation = false) {
 }
 
 function renderContent(preserveScroll = false) {
+  loadSelectedBoard();
   state.cleanup?.();
   state.cleanup = null;
   const content = shell.querySelector('.hcc-content');
@@ -376,7 +420,7 @@ inspector.addEventListener('close', () => {
   }
 });
 document.addEventListener('focusout', () => setTimeout(() => {
-  if (state.pending && !inspector.open && !document.activeElement?.matches('input,select,textarea')) {
+  if (state.pending && canRenderRefresh()) {
     state.pending = false;
     renderContent(true);
   }

@@ -94,6 +94,9 @@ export function sidecarError(error) {
 }
 
 const validSession = session => typeof session === 'string' && /^[a-zA-Z0-9_-]{1,120}$/.test(session);
+function withSessionLink(task) {
+  return {...task, sessionHref: validSession(task.session) ? webuiHref(`session/${encodeURIComponent(task.session)}`) : task.sessionHref};
+}
 const ranges = new Set(['1h', '24h', '7d', '30d']);
 
 export function readHistory(range) {
@@ -104,7 +107,7 @@ export function readHistory(range) {
 export async function readTaskDetail(id) {
   if (typeof id !== 'string' || id.length > 160) throw new Error('Invalid task ID');
   const task = await request(`${extensions}kanban/task?id=${encodeURIComponent(id)}`);
-  return { ...task, sessionHref: validSession(task.session) ? webuiHref(`session/${encodeURIComponent(task.session)}`) : task.sessionHref,
+  return { ...withSessionLink(task),
     links: Array.isArray(task.links) ? task.links.map(link => link.kind === 'session' && validSession(link.id)
       ? { ...link, href: webuiHref(`session/${encodeURIComponent(link.id)}`) } : link) : [] };
 }
@@ -113,6 +116,13 @@ export async function readTaskDetail(id) {
 // select one card, and the response is the chronological entries the graph shows when a
 // node is opened. Both halves are validated because they reach the proxy as a query.
 const boardSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export async function readBoard(slug) {
+  if (!boardSlug.test(slug)) throw new Error('Invalid board');
+  const result = await request(`${extensions}kanban/board?slug=${encodeURIComponent(slug)}`);
+  if (result.slug !== slug || !Array.isArray(result.tasks)) throw new Error('Invalid board response');
+  return {...result, tasks: result.tasks.map(withSessionLink)};
+}
+
 export async function readTaskHistory(board, id, cursor) {
   if (typeof id !== 'string' || !id || id.length > 160) throw new Error('Invalid task ID');
   if (typeof board !== 'string' || !boardSlug.test(board)) throw new Error('Invalid board');
@@ -199,9 +209,7 @@ export async function readLive() {
     live.runs = live.agents.filter(agent => agent.kind !== 'profile' && !active.has(agent.status));
     live.agents = live.agents.filter(agent => agent.kind === 'profile' || active.has(agent.status));
   }
-  live.tasks = live.tasks.map(task => ({
-    ...task, sessionHref: validSession(task.session) ? webuiHref(`session/${encodeURIComponent(task.session)}`) : task.sessionHref,
-  }));
+  live.tasks = live.tasks.map(withSessionLink);
   const agentsById = new Map([...live.runs, ...live.agents].map(agent => [agent.id, agent]));
   live.events = live.events.map(event => ({
     ...event, href: event.href || agentsById.get(event.from)?.href || agentsById.get(event.to)?.href,

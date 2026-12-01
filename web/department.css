@@ -64,3 +64,28 @@
 .hcc-dept-focus button { display:flex; align-items:center; gap:7px; padding:6px 9px; border:1px solid var(--line); background:var(--panel); color:var(--text); border-radius:8px; font-size:12px; cursor:pointer; }
 .hcc-dept-focus button:hover { border-color:var(--accent); }
 .hcc-dept-focus small { color:var(--muted); font-size:10px; }
+
+.hcc-dept-filter { display:flex; flex:0 1 190px; min-width:0; }
+.hcc-dept-filter > span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.hcc-dept-filter .hcc-select { width:100%; min-width:0; max-width:100%; }
+.hcc-dept-coverage { margin:0 0 10px; color:var(--muted); font-size:11px; line-height:1.5; }
+.hcc-dept-transfer { display:flex; align-items:center; gap:9px; width:100%; min-width:0; padding:9px 12px; margin:0 0 10px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); text-align:left; cursor:pointer; }
+.hcc-dept-transfer > span { display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-size:10px; flex-shrink:0; }
+.hcc-dept-transfer > strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:500; }
+.hcc-dept-transfer > time { flex:0 0 auto; color:var(--muted); font-size:10px; margin-left:auto; }
+.hcc-dept-transfer > svg { flex:0 0 auto; }
+.hcc-dept-transfer:hover { border-color:var(--accent); }
+@media (max-width:600px) {
+  .hcc-graph-tools:has(.hcc-dept-filter) { gap:7px; }
+  .hcc-dept-filter { flex:1 1 calc(50% - 7px); }
+  .hcc-dept-filter .hcc-select { font-size:11px; }
+  .hcc-graph-tools:has(.hcc-dept-filter) .hcc-legend { flex:1 0 100%; gap:8px; flex-wrap:nowrap; overflow-x:auto; padding-bottom:4px; white-space:nowrap; }
+  .hcc-graph-tools:has(.hcc-dept-filter) .hcc-legend > span { flex:0 0 auto; font-size:9px; }
+  .hcc-dept-focus { flex-wrap:nowrap; overflow-x:auto; max-width:100%; padding-bottom:10px; }
+  .hcc-dept-focus > span,.hcc-dept-focus button { flex:0 0 auto; white-space:nowrap; }
+  .hcc-dept-focus button { padding:5px 7px; }
+  .hcc-dept-transfer { gap:6px; padding:8px; }
+  .hcc-dept-transfer > span { font-size:0; gap:0; }
+  .hcc-dept-transfer > strong { font-size:11px; }
+  .hcc-dept-transfer > time { font-size:9px; }
+}

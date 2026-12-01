@@ -426,6 +426,81 @@ function openPiJobs(data) {
   return counts;
 }
 
+// A board scope is based on explicit task/job references, never on a person's
+// current assignment alone: one employee can work on several boards at once.
+function departmentModel(ctx, f, hierarchy) {
+  const data = ctx.data;
+  const inventory = new Map((data.agents || []).filter(agent => !isTopology(agent)).map(agent => [agent.id,agent]));
+  const index = endpointIndex(data);
+  const resolve = value => inventory.has(value) ? value : v2Endpoint(value,index);
+  const owner = id => {
+    const seen = new Set();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const agent = inventory.get(id);
+      if (agent?.kind === 'profile') return id;
+      id = agent?.parent;
+    }
+    return null;
+  };
+  const boardOfTask = value => {
+    if (value && typeof value === 'object') return value.board || index.tasks.get(value.id)?.board || null;
+    if (typeof value !== 'string') return null;
+    const ref = value.startsWith('card:') ? value.slice(5) : value;
+    return index.tasks.get(ref)?.board || (data.boards || []).find(board => ref.startsWith(`${board.slug}:`))?.slug || null;
+  };
+  const boardOfJob = value => {
+    const job = index.jobs.get(String(value || '').replace(/^pi_job:/,''));
+    return job?.board || boardOfTask(job?.task) || null;
+  };
+  const boardOf = item => item?.board || boardOfTask(item?.current_task) || boardOfTask(item?.bound_task)
+    || boardOfTask(item?.task_id || item?.task || item?.thread)
+    || boardOfJob(item?.job_id || item?.jobId || (item?.kind === 'pi_job' ? item.id : null))
+    || boardOfTask(item?.from) || boardOfTask(item?.to) || boardOfJob(item?.from_id || item?.from) || boardOfJob(item?.to_id || item?.to) || null;
+  const inBoard = item => !f.board || boardOf(item) === f.board;
+  const owns = id => !f.profile || owner(resolve(id)) === f.profile;
+  const participant = item => !f.profile || [item.from_id || item.from,item.to_id || item.to,item.assignee].some(id => id && owns(id))
+    || (item.profile && owns(item.profile));
+  const tasks = (data.tasks || []).filter(inBoard);
+  const communications = anchoredCommunications(communicationRecords(data).filter(item => inBoard(item) && participant(item)),index,inventory,null);
+  const events = communications.sort((a,b) => (timestamp(b.at)||0) - (timestamp(a.at)||0));
+  const rawEdges = (data.edges || []).filter(item => inBoard(item) && participant(item));
+  const links = [...(data.links || []).filter(item => inBoard(item) && participant(item)),
+    ...(data.piLinks || []).filter(item => inBoard(item) && participant(item)),
+    ...conversationLinks(events,inventory),...v2Links({...data,edges:rawEdges},inventory,index)];
+  const boardMembers = new Set();
+  if (f.board) {
+    for (const agent of inventory.values()) if (inBoard(agent)) boardMembers.add(agent.id);
+    for (const task of tasks) { const id = resolve(task.assignee); if (inventory.has(id)) boardMembers.add(id); }
+    for (const item of [...events,...rawEdges]) for (const value of [item.from_id || item.from,item.to_id || item.to]) {
+      const id = resolve(value); if (inventory.has(id)) boardMembers.add(id);
+    }
+  }
+  const kindOk = agent => !f.kind || (f.kind === 'profile' ? agent.kind === 'profile' : agent.kind !== 'profile');
+  const ordered = hierarchyOrder(hierarchy).filter(agent => inventory.has(agent.id));
+  const scope = ordered.filter(agent => kindOk(agent) && owns(agent.id) && (!f.board || boardMembers.has(agent.id)));
+  const seeds = scope.filter(agent => f.showHistory || agent.kind === 'profile' || isExecutor(agent));
+  const shownIds = new Set(seeds.map(agent => agent.id));
+  for (const agent of seeds) {
+    let parent = agent.parent;
+    const seen = new Set();
+    while (inventory.has(parent) && !seen.has(parent)) { seen.add(parent); shownIds.add(parent); parent = inventory.get(parent).parent; }
+  }
+  const maskTask = agent => {
+    if (!f.board) return agent;
+    const task = taskFor(agent,data.tasks || []);
+    if (task?.board === f.board) return agent;
+    return {...agent,current_task:null,bound_task:null,task:null,lastAction:null,activity:agent.activity ? {...agent.activity,detail:''} : agent.activity};
+  };
+  const shown = ordered.filter(agent => shownIds.has(agent.id)).map(maskTask);
+  const chosen = shown.find(agent => agent.id === f.selected) || shown.find(agent => agent.id === f.profile) || shown[0];
+  const scopedJobs = (data.pi_jobs || []).filter(item => inBoard(item) && (!f.profile || owns(item.profile)));
+  return {agents:shown,shown,chosen,events,tasks,entities:[...shown,...tasks,...events],
+    piJobs:openPiJobs({...data,pi_jobs:scopedJobs}),edges:visibleEdges(shown,links),hierarchy,
+    archivedCount:scope.filter(agent => agent.kind !== 'profile' && !isExecutor(agent)).length,
+    board:f.board || null,profile:f.profile || null,scopeTaskCount:tasks.length};
+}
+
 function graphModel(ctx) {
   const f = ctx.filters('graph');
   const routeMode = piRouteModes.find(option => option.mode === f.mode);
@@ -438,6 +513,8 @@ function graphModel(ctx) {
     return { agents, shown, chosen, edges: visibleEdges(shown, route.links, {perKind: false}),
       events: [], tasks: [], route, routeMode };
   }
+  const hierarchy = hierarchyOf(ctx.data);
+  if (hierarchy) return departmentModel(ctx,f,hierarchy);
   const live = ctx.data.agents.filter(agent => agent.kind === 'profile' || (!isTopology(agent) && agent.parent) || isExecutor(agent));
   const inventory = new Map((ctx.data.piAgents || []).filter(isTopology).map(agent => [agent.id, agent]));
   for (const agent of live) inventory.set(agent.id, agent);
@@ -472,32 +549,6 @@ function graphModel(ctx) {
   const shown = agents.slice(0, 24);
   if (chosen && !shown.includes(chosen)) shown[shown.length - 1] = chosen;
   const piJobs = openPiJobs(ctx.data);
-
-  // When the snapshot carries a parent chain, the map is a tree: every member of the
-  // team shows, live or not, in reporting order, and the counted edges still resolve to
-  // the employee-to-employee relationships they always drew. Without parentage the
-  // free-form layout above is used unchanged.
-  const hierarchy = hierarchyOf(ctx.data);
-  if (hierarchy && !route) {
-    const kindOk = agent => !f.kind || (f.kind === 'profile'
-      ? agent.kind === 'profile' : (agent.kind !== 'profile' && !isTopology(agent)));
-    const scopedOk = agent => !scoped || matching(agent) || relevant.has(agent.id) || relevant.has(agent.profile);
-    const ordered = hierarchyOrder(hierarchy).filter(agent => kindOk(agent) && scopedOk(agent));
-    const needed = new Set(ordered.filter(agent => agent.kind === 'profile' || isExecutor(agent)).map(agent => agent.id));
-    for (const id of [...needed]) {
-      let parent = hierarchy.byId.get(id)?.parent;
-      const visited = new Set();
-      while (parent && !visited.has(parent)) { visited.add(parent); needed.add(parent); parent = hierarchy.byId.get(parent)?.parent; }
-    }
-    const tree = ordered.filter(agent => f.showHistory || needed.has(agent.id));
-    // Configured roles are infrastructure, not employee or executor evidence.
-    const roster = tree.filter(agent => !isTopology(agent));
-    const treeChosen = roster.find(agent => agent.id === f.selected) || roster[0];
-    const treeShown = roster.slice();
-    if (treeChosen && !treeShown.includes(treeChosen)) treeShown[treeShown.length - 1] = treeChosen;
-    return {agents: roster, shown: treeShown, chosen: treeChosen, events, tasks, entities, piJobs,
-      edges: visibleEdges(treeShown, links), hierarchy, archivedCount: ordered.filter(agent => !needed.has(agent.id)).length};
-  }
 
   return {agents, shown, chosen, events, tasks, entities, piJobs, edges: visibleEdges(shown, links)};
 }
@@ -1012,6 +1063,45 @@ export function taskHistoryKey(task) {
   return `${prefix}${id.startsWith(prefix) ? id.slice(prefix.length) : id}`;
 }
 
+function departmentRole(agent,ctx) {
+  const raw = typeof agent.department_role === 'string' ? agent.department_role.trim() : '';
+  if (raw) {
+    let text = raw;
+    for (const name of [...new Set([agent.name,agent.profile].filter(Boolean))].sort((a,b) => b.length-a.length)) {
+      const prefix = text.slice(0,name.length);
+      const rest = text.slice(name.length);
+      if (prefix.toLocaleLowerCase() === name.toLocaleLowerCase() && /^[\s:—–-]/.test(rest)) text = rest.replace(/^[\s:—–-]+/,'');
+    }
+    return text || raw;
+  }
+  if (isDefaultProfile(agent)) return ctx.t('Department lead · default','Руководитель · default');
+  if (agent.kind === 'profile' && ['Employee','employee','profile'].includes(agent.role || agent.kind)) return ctx.t('Employee','Сотрудник');
+  if (agent.kind === 'pi_job') return ctx.t('Pi job','Pi-задание');
+  if (agent.kind === 'subagent') return ctx.t('Pi subagent','Подагент Pi');
+  return agent.role || agent.kind || '—';
+}
+
+function departmentFilters(ctx) {
+  const {esc,t} = ctx;
+  const f = ctx.filters('graph');
+  const select = (key,en,ru,rows) => `<label class="hcc-dept-filter"><span>${t(en,ru)}</span><select class="hcc-select" id="hcc-graph-${key}" data-graph-filter="${key}" aria-label="${t(en,ru)}"><option value="">${t(en,ru)}</option>${rows.map(([value,label]) => `<option value="${esc(value)}"${f[key] === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select></label>`;
+  const boards = (ctx.data.boards || []).filter(board => board?.slug).map(board => [board.slug,`${board.name || board.slug}${board.archived ? t(' · archived',' · архив') : ''}`]);
+  const profiles = ctx.data.agents.filter(agent => agent.kind === 'profile').map(agent => [agent.id,isDefaultProfile(agent) ? t('Lead','Руководитель') : agent.name]);
+  return select('board','All boards','Все доски',boards) + select('profile','All employees','Все сотрудники',profiles);
+}
+
+function latestDepartmentTransfer(ctx,model) {
+  const inventory = new Map((ctx.data.agents || []).map(agent => [agent.id,agent]));
+  const event = model.events.find(item => item.from !== item.to && inventory.has(item.from) && inventory.has(item.to) && Number.isFinite(timestamp(item.at)));
+  if (!event) return '';
+  const name = id => { const agent = inventory.get(id); return isDefaultProfile(agent) ? ctx.t('Lead','Руководитель') : agent.name; };
+  const reference = event.task_id || event.task || event.thread;
+  const task = model.tasks.find(item => item.id === reference || taskHistoryKey(item) === reference);
+  const key = taskHistoryKey(task || (event.board && typeof reference === 'string' ? {board:event.board,id:reference} : null));
+  const action = key ? `data-graph-task="${ctx.esc(key)}"` : `data-graph-event="${model.events.indexOf(event)}"`;
+  return `<button type="button" class="hcc-dept-transfer" ${action}><span>${ctx.icon(eventIcons[event.kind] || 'communications',14)}${ctx.t('Latest transfer','Последняя передача')}</span><strong>${ctx.esc(name(event.from))} → ${ctx.esc(name(event.to))}</strong><time>${ctx.esc(ctx.rel(event.at))}</time>${ctx.icon('arrow',13)}</button>`;
+}
+
 function selectedPanel(agent, model, ctx) {
   const { esc, t, icon, avatar, status } = ctx;
   if (!agent) return `<p class="hcc-empty-text">${t('Select a node to inspect it.', 'Выберите узел для просмотра.')}</p>`;
@@ -1022,7 +1112,7 @@ function selectedPanel(agent, model, ctx) {
   const reading = model.hierarchy ? activityOf(agent) : null;
   const historyKey = taskHistoryKey(taskObj);
   return `<div class="hcc-selected-agent">
-    <div class="hcc-selected-summary">${avatar(agent, 48)}<div><strong>${esc(agent.name)}</strong><small>${esc(agent.role || agent.kind)}${agent.profile ? ` · ${esc(agent.profile)}` : ''}</small></div></div>
+    <div class="hcc-selected-summary">${avatar(agent, 48)}<div><strong>${esc(agent.name)}</strong><small>${esc(departmentRole(agent,ctx))}${agent.profile ? ` · ${esc(agent.profile)}` : ''}</small></div></div>
     <dl class="hcc-selected-meta">
       <div><dt>${model.route ? t('Recorded status', 'Статус в записи') : t('Status', 'Статус')}</dt><dd>${status(nodeState(agent))}</dd></div>
       ${jobs ? `<div><dt>${t('Open Pi jobs', 'Открытые задания Pi')}</dt><dd>${esc(ctx.fmt(jobs.open))}</dd></div>` : ''}
@@ -1061,9 +1151,9 @@ function graphNavigation(ctx, mode, counts) {
       <button type="button" id="hcc-graph-mode-history" data-graph-mode="history" aria-pressed="${mode === 'history'}">${icon('clock', 16)}${t('Run history','История запусков')} <small>${fmt(ctx.data.runs.length)}</small></button>
     </div>
     ${mode === 'live' ? `<div class="hcc-graph-counters">
-      <button type="button" data-graph-kind="profile" aria-pressed="${f.kind === 'profile'}"><strong>${fmt(counts.profiles)}</strong> ${t('Profiles','Профили')}</button>
-      <button type="button" data-graph-kind="executor" aria-pressed="${f.kind === 'executor'}"><strong>${fmt(counts.executors)}</strong> ${t('Pi executors','Pi-исполнители')}</button>
-      <button type="button" data-graph-issues><strong>${fmt(ctx.data.issues.length)}</strong> ${t('Needs attention','Требуют внимания')}</button>
+      <button type="button" data-graph-kind="profile" aria-pressed="${f.kind === 'profile'}">${t('Profiles','Профили')} <strong>${fmt(counts.profiles)}</strong></button>
+      <button type="button" data-graph-kind="executor" aria-pressed="${f.kind === 'executor'}">${t('Pi executors','Pi-исполнители')} <strong>${fmt(counts.executors)}</strong></button>
+      <button type="button" data-graph-issues>${t('Needs attention','Требуют внимания')} <strong>${fmt(ctx.data.issues.length)}</strong></button>
     </div>` : ''}
   </div>`;
 }
@@ -1151,9 +1241,9 @@ export function renderGraph(ctx) {
   return `
     ${graphNavigation(ctx, model.routeMode?.mode || 'live', {profiles, executors: ctx.data.agents.filter(isExecutor).length})}
     ${model.route ? '' : `<div class="hcc-graph-tools">
-      ${treeMode ? '' : `<span>${icon('filter',15)}${t('Scope','Фильтры')}</span>`}
+      ${treeMode ? departmentFilters(ctx) : `<span>${icon('filter',15)}${t('Scope','Фильтры')}</span>`}
       ${model.hierarchy ? `<button type="button" class="hcc-quiet-button" data-graph-history-toggle aria-pressed="${Boolean(f.showHistory)}">${icon('clock',13)}${t('Completed executors','Завершённые исполнители')} · ${ctx.fmt(model.archivedCount || 0)}</button>` : ''}
-      ${values(model.entities,'project').length > 1 ? filterSelect('project','All projects','Все проекты',values(model.entities,'project'),ctx) : ''}
+      ${!treeMode && values(model.entities,'project').length > 1 ? filterSelect('project','All projects','Все проекты',values(model.entities,'project'),ctx) : ''}
       ${!treeMode && values(model.entities,'team').length > 1 ? filterSelect('team','All teams','Все команды',values(model.entities,'team'),ctx) : ''}
       ${!treeMode && values(model.entities,'session').length > 1 ? filterSelect('session','All sessions','Все сессии',values(model.entities,'session'),ctx) : ''}
       <div class="hcc-legend">
@@ -1167,6 +1257,8 @@ export function renderGraph(ctx) {
         ${model.edges.some(edge => edge.kind === 'configured') ? legend('configured') : ''}
       </div>
     </div>`}
+    ${treeMode && f.board ? `<p class="hcc-dept-coverage">${t('Board cards loaded','Загружено карточек доски')} · <strong>${ctx.fmt(model.scopeTaskCount)}</strong>${Number.isFinite(ctx.data.boards?.find(board => board.slug === f.board)?.total) ? ` / ${ctx.fmt(ctx.data.boards.find(board => board.slug === f.board).total)}` : ''}${ctx.data.boardDetail?.failed ? ` · ${t('Board read failed','Не удалось прочитать доску')}` : ''}</p>` : ''}
+    ${treeMode ? latestDepartmentTransfer(ctx,model) : ''}
     ${treeMode && focusOwners.length ? `<div class="hcc-dept-focus"><span>${t('In focus','В фокусе')}</span>${focusOwners.map(agent => `<button type="button" data-graph-focus="${esc(agent.id)}">${avatar(agent,20)}${esc(agent.name)}<small>${esc(t(...activityOf(agent).label))}</small>${icon('arrow',12)}</button>`).join('')}</div>` : ''}
     <div class="hcc-graph-layout" style="--side-width:${Number(graphView?.sideWidth) || 288}px">
       <section class="hcc-panel hcc-graph-card${treeMode ? ' is-department' : ''}${model.route ? ' is-historical' : ''}">
@@ -1188,7 +1280,7 @@ export function renderGraph(ctx) {
               const compact = Boolean(tree?.folded?.has(agent.id));
               const description = model.route ? statusLabel(agent.status, t)
                 : agent.kind === 'pi-role' ? t('Configured role', 'Роль из конфигурации')
-                : agent.department_role || (isDefaultProfile(agent) ? t('Department lead · default','Руководитель · default') : agent.kind === 'profile' && ['Employee','employee','profile'].includes(agent.role || agent.kind) ? t('Employee','Сотрудник') : agent.kind === 'pi_job' ? t('Pi job','Pi-задание') : agent.kind === 'subagent' ? t('Pi subagent','Подагент Pi') : agent.role || agent.kind || '—');
+                : departmentRole(agent,ctx);
               const taskObj = taskFor(agent, model.tasks);
               const historyKey = taskHistoryKey(taskObj);
               if (!treeMode) return `<button type="button" class="hcc-node ${index === 0 ? 'is-core' : ''} ${agent.id === model.chosen?.id ? 'is-selected' : ''}" style="left:${pos.x}px;top:${pos.y}px" data-graph-agent="${esc(agent.id)}" aria-pressed="${agent.id === model.chosen?.id}">${avatar(agent, index === 0 ? 72 : 50)}<span class="node-label"><strong>${esc(agent.name)}</strong><small>${esc(description)}</small></span>${task ? `<span class="node-task">${taskChip(task, ctx)}</span>` : ''}</button>`;
@@ -1202,7 +1294,7 @@ export function renderGraph(ctx) {
             }).join('')}
             ${graphMessageCards(model, coords, ctx, dims)}
           </div>
-          ${model.agents.length ? '' : `<div class="hcc-stage-empty">${icon('graph', 33)}<strong>${ctx.loading ? t('Reading the agent inventory','Получаем список исполнителей') : t('No agents in this view', 'В этом представлении нет агентов')}</strong><span>${ctx.loading ? t('Waiting for the authenticated WebUI proxy.','Ожидаем ответ серверного прокси WebUI.') : t('Check source availability or clear the filters.', 'Проверьте доступность источников или сбросьте фильтры.')}</span></div>`}
+          ${model.agents.length ? '' : `<div class="hcc-stage-empty">${icon('graph', 33)}<strong>${ctx.loading ? t('Reading the agent inventory','Получаем список исполнителей') : t('No matching records in this snapshot','В текущем снимке нет подходящих записей')}</strong><span>${ctx.loading ? t('Waiting for the authenticated WebUI proxy.','Ожидаем ответ серверного прокси WebUI.') : t('Check source availability or clear the filters.', 'Проверьте доступность источников или сбросьте фильтры.')}</span></div>`}
           ${model.agents.length > model.shown.length ? `<span class="hcc-stage-note">${model.shown.length} / ${model.agents.length} ${t('shown', 'показано')}</span>` : ''}
           <!-- Fitting writes the stage's own height. The ruler is the element whose width the fit
                actually depends on, so watching it never reacts to a height the fit just wrote. -->
@@ -1355,13 +1447,16 @@ export function bindGraph(ctx) {
   container.querySelectorAll('[data-graph-filter]').forEach(select => {
     select.onchange = () => {
       f[select.dataset.graphFilter] = select.value;
+      delete f.selected; delete f.x; delete f.y;
       delete f.zoom;
       ctx.update();
     };
   });
   container.querySelectorAll('[data-graph-focus]').forEach(button => {
     button.onclick = () => {
-      const target = [...stage.querySelectorAll('[data-graph-node-id]')].find(node => node.dataset.graphNodeId === button.dataset.graphFocus);
+      f.selected = button.dataset.graphFocus;
+      ctx.update();
+      const target = [...ctx.root.querySelectorAll('[data-graph-node-id]')].find(node => node.dataset.graphNodeId === f.selected);
       target?.scrollIntoView({behavior: 'smooth',block: 'center',inline: 'nearest'});
       target?.querySelector('[data-graph-agent]')?.focus({preventScroll:true});
     };
@@ -1395,7 +1490,7 @@ export function bindGraph(ctx) {
     const href = ctx.safeHref(agent.href);
     const related = model.events.filter(event => event.from === agent.id || event.to === agent.id).slice(0, 8);
     detail(agent.name, `
-      <dl><dt>${t('Role', 'Роль')}</dt><dd>${esc(agent.role || agent.kind || '—')}</dd>
+      <dl><dt>${t('Role', 'Роль')}</dt><dd>${esc(departmentRole(agent,ctx))}</dd>
       <dt>${t('Profile', 'Профиль')}</dt><dd>${esc(agent.profile || '—')}</dd>
       <dt>${t('Model', 'Модель')}</dt><dd>${esc(agent.model || '—')}</dd>
       <dt>${model.route ? t('Recorded status', 'Статус в записи') : t('Status', 'Статус')}</dt><dd>${ctx.status(agent.status)}</dd>
@@ -1431,7 +1526,7 @@ export function bindGraph(ctx) {
         case 'full':
           try {
             if (document.fullscreenElement) await document.exitFullscreen();
-            else await graphCard.requestFullscreen();
+            else await (ctx.root.querySelector('.hcc-main') || graphCard).requestFullscreen();
           } catch {
             detail(t('Fullscreen', 'Полноэкранный режим'), `<p>${t('Fullscreen is unavailable in this browser context.', 'Полноэкранный режим недоступен в этом контексте браузера.')}</p>`);
           }

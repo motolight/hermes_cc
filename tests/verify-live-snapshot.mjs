@@ -619,6 +619,39 @@ heading('Department ownership, task identity, and transient signals');
   check('completed executor retains its proven task history',history.includes('data-graph-task="board:done"'));
   const base=treeWorld(data.agents), changed=treeWorld(data.agents.map(agent=>({...agent,status:'working',active:true})));
   check('node geometry is independent of observed activity',JSON.stringify([...base.coords])===JSON.stringify([...changed.coords]));
+  // Board/profile filters intersect, and keep only verified ancestors as context.
+  data.boards=[{slug:'alpha',name:'Alpha board',total:7},{slug:'beta',name:'Beta board',total:3},{slug:'empty',name:'Empty snapshot board',total:16}];
+  data.agents.push({id:'profile:c',profile:'c',name:'Idle C',kind:'profile',parent:'profile:default',state:'idle',status:'idle',current_task:null});
+  data.agents[0].current_task={id:'beta:lead',board:'beta',title:'OTHER BOARD LEAD TASK',status:'running'};
+  data.agents[2]={...data.agents[2],name:'mercury',department_role:'mercury — Релизы и приёмка',current_task:{id:'beta:b',board:'beta',title:'OTHER BOARD CURRENT TASK',status:'running'}};
+  data.agents[3].bound_task={id:'alpha:job',board:'alpha',title:'Alpha job task',status:'running'};
+  data.agents[5].bound_task=data.agents[3].bound_task;
+  data.agents[4].bound_task={id:'beta:old',board:'beta',title:'OTHER BOARD OLD TASK',status:'done'};
+  data.tasks=[{id:'alpha:a',board:'alpha',assignee:'a',title:'Alpha old assignment',status:'done'},{id:'beta:b',board:'beta',assignee:'b',title:'OTHER BOARD CURRENT TASK',status:'running'}];
+  data.edges=[{from:'profile:b',to:'pi_job:open',kind:'delegate',board:'alpha',at:now,active:true},{from:'pi_job:open',to:'subagent:nested',kind:'delegate',board:'alpha',at:now,active:true},{from:'profile:a',to:'profile:b',kind:'handoff',board:'beta',detail:'OTHER BOARD LINK',at:now,active:true}];
+  data.communications=[{id:'alpha-message',channel:'communication',kind:'message',board:'alpha',task:'alpha:a',from:'profile:a',to:'profile:b',at:now,title:'Alpha transfer',body:'ALPHA MESSAGE'}, {id:'beta-message',channel:'communication',kind:'message',board:'beta',task:'beta:b',from:'profile:a',to:'profile:b',at:now,title:'Other transfer',body:'OTHER BOARD MESSAGE'}];
+  Object.assign(ctx.filters('graph'),{board:'alpha',profile:'',showHistory:false});
+  const alpha=renderGraph(ctx);
+  check('department filters use authoritative board inventory and include idle staff',alpha.includes('value="empty"') && alpha.includes('value="profile:c"'));
+  check('board scope preserves verified owners and their nested execution',canvasNodes(alpha).size===5 && canvasNodes(alpha).has('profile:default') && canvasNodes(alpha).has('profile:b') && canvasNodes(alpha).has('subagent:nested'));
+  check('board scope excludes foreign task labels, messages and directed edges',!alpha.includes('OTHER BOARD') && !alpha.includes('data-graph-link="dependency" data-graph-from="profile:a" data-graph-to="profile:b"'));
+  check('board coverage distinguishes snapshot window from full board',/hcc-dept-coverage[\s\S]*?<strong>1<\/strong> \/ 7/.test(alpha));
+  check('latest scoped transfer opens its explicitly linked task',/<button[^>]*class="hcc-dept-transfer"[^>]*data-graph-task="alpha:a"/.test(alpha));
+  check('department role omits the repeated employee name',alpha.includes('<small>Релизы и приёмка</small>') && !alpha.includes('mercury — Релизы'));
+  check('profile count label precedes its numeral',/data-graph-kind="profile"[^>]*>Profiles <strong>4<\/strong>/.test(alpha));
+  Object.assign(ctx.filters('graph'),{profile:'profile:a'});
+  const alphaA=renderGraph(ctx);
+  check('board and employee filters use intersection with ancestors only',[...canvasNodes(alphaA)].sort().join('|')==='profile:a|profile:default');
+  check('historical assignment does not become an employee current task',!/<article[^>]*data-graph-node-id="profile:a"[\s\S]*?data-graph-task=[\s\S]*?<\/article>/.test(alphaA));
+  Object.assign(ctx.filters('graph'),{profile:'profile:c'});
+  const empty=renderGraph(ctx);
+  check('empty intersection does not keep a misleading Lead node',canvasNodes(empty).size===0 && empty.includes('No matching records in this snapshot'));
+  Object.assign(ctx.filters('graph'),{board:'',profile:'profile:c'});
+  check('an idle employee remains selectable without a board scope',[...canvasNodes(renderGraph(ctx))].sort().join('|')==='profile:c|profile:default');
+  Object.assign(ctx.filters('graph'),{board:'empty',profile:''});
+  const emptyBoard=renderGraph(ctx);
+  check('a board outside the snapshot remains selectable and honestly empty',canvasNodes(emptyBoard).size===0 && /hcc-dept-coverage[\s\S]*?<strong>0<\/strong> \/ 16/.test(emptyBoard));
+
 }
 
 // --- live snapshot ------------------------------------------------------------
@@ -729,23 +762,23 @@ if (!existsSync(snapshotPath)) {
   };
   const endpointOf = (event, side) => event[`${side}_id`] || event[side];
   const otherOf = (event, side) => endpointOf(event,side === 'from' ? 'to' : 'from');
-  // An endpoint that is simply absent reads as "Unassigned"; an endpoint whose record
+  // A missing participant is labelled by its direction; an endpoint whose record
   // has been dropped reads as the kind of thing its identifier names.
   const partyLabels = {
     delegation: ['Delegation', 'Делегирование'], subagent: ['Subagent', 'Субагент'],
     worker: ['Worker run', 'Запуск воркера'], session: ['Session', 'Сессия'],
     pi: ['Pi Bridge', 'Pi-мост'], pi_job: ['Pi job', 'Pi-задание'], card: ['Task card', 'Карточка задачи'],
   };
-  const expectedUnassigned = communication.reduce((total, event) => total +
-    ['from', 'to'].filter(side => !endpointOf(event, side) && otherOf(event, side)).length, 0);
-  const unassigned = routes.filter(route => route.includes('Unassigned')).length;
-  check('a missing endpoint is labelled, not blank', unassigned === expectedUnassigned,
-    `${unassigned} of ${expectedUnassigned}`);
   const routesRu = routeOf(liveHtml['communications.ru'] || '');
+  for (const [side,en,ru] of [['from','Sender unknown','Отправитель неизвестен'],['to','Recipient unspecified','Адресат не указан']]) {
+    const expected = communication.filter(event => !endpointOf(event,side) && !event[`${side}Name`] && otherOf(event,side)).length;
+    const english = routes.reduce((count,route) => count + routeSideNames(route).filter(name => name === en).length,0);
+    const russian = routesRu.reduce((count,route) => count + routeSideNames(route).filter(name => name === ru).length,0);
+    check(`a missing ${side} participant has a truthful directional label`,english === expected,`${english} of ${expected}`);
+    check(`a missing ${side} participant has a truthful directional label (ru)`,russian === expected,`${russian} of ${expected}`);
+  }
   const typedJobs = [...new Set(communication.flatMap(event => [event.from_id,event.to_id]).filter(id => typeof id === 'string' && id.startsWith('pi_job:')))];
   check('typed Pi participants retain their exact job identity in both locales',typedJobs.every(id => routes.some(route => routeSideNames(route).includes(`Pi job ${id.slice(7)}`)) && routesRu.some(route => routeSideNames(route).includes(`Задание Pi ${id.slice(7)}`))),typedJobs.join(', '));
-  check('a missing endpoint is labelled (ru)',
-    routesRu.filter(route => route.includes('Не назначено')).length === expectedUnassigned);
   const orphanPrefixes = [...new Set(communication.flatMap((event) => ['from', 'to']
     .filter((side) => endpointOf(event, side) && !resolves(event, side))
     .map((side) => String(endpointOf(event, side)).split(':')[0])

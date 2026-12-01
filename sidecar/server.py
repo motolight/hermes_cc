@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 from activity import ActivityTracker, collect_activity
 from comms import collect_comms, team_communications, correlate_pi_events
 from history import BackgroundCollector, HistoryStore, RANGES
-from kanban import collect_kanban, read_kanban_task
+from kanban import BOARD_SLUG, collect_kanban, read_kanban_task, read_kanban_board
 from pi_direct import bridge_ownership, collect_pi_direct
 from pi_integration import collect_pi_bridge
 from pi_roles import read_pi_roles
@@ -687,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/health":
             self.reply(HTTPStatus.OK, json_body({"status": "ok", "runtime": {"sidecar": "hermes-command-center"},
                                                 "pid": os.getpid()}))
-        elif not (route == "/snapshot" or route == "/kanban/task"
+        elif not (route == "/snapshot" or route == "/kanban/task" or route == "/kanban/board"
                  or route == "/task/history"
                  or route.startswith(("/history/", "/employee/"))):
             self.reply(HTTPStatus.NOT_FOUND, b'{"error":"not_found"}')
@@ -714,6 +714,27 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return HTTPStatus.BAD_REQUEST, b'{"error":"invalid_filter"}'
             return HTTPStatus.OK, self.server.snapshot.filtered(board, profile)
+        if route == "/kanban/board":
+            if len(self.path) > 512:
+                return HTTPStatus.BAD_REQUEST, b'{"error":"invalid_board"}'
+            try:
+                parsed = parse_qs(query, strict_parsing=True, keep_blank_values=True,
+                                  max_num_fields=1, errors="strict")
+                (slug,) = parsed["slug"]
+                if set(parsed) != {"slug"} or not BOARD_SLUG.fullmatch(slug):
+                    raise ValueError
+            except (KeyError, ValueError):
+                return HTTPStatus.BAD_REQUEST, b'{"error":"invalid_board"}'
+            result, reason = read_kanban_board(self.server.config.hermes_home, slug,
+                                              time.monotonic() + DB_TIME_LIMIT)
+            if result is None:
+                status = HTTPStatus.NOT_FOUND if reason == "unknown_board" else HTTPStatus.SERVICE_UNAVAILABLE
+                return status, json_body({"error": "not_found" if status == HTTPStatus.NOT_FOUND else "source_unavailable",
+                                          "reason": reason})
+            body = json_body(result)
+            if len(body) > MAX_SNAPSHOT_BYTES:
+                raise SnapshotTooLarge
+            return HTTPStatus.OK, body
         if route == "/task/history":
             # ?board=&id= names one card; the id is validated before it reaches a query,
             # and the board is matched against the registry, never opened by name alone.

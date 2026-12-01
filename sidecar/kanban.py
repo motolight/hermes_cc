@@ -188,7 +188,8 @@ def _last_update(db, events, task, runs):
 
 
 def _read_board(db, board, deadline):
-    db.execute("BEGIN")  # Keep cards, dependency links and attempts in the same read snapshot.
+    if not db.in_transaction:
+        db.execute("BEGIN")  # Keep cards, dependency links and attempts in the same read snapshot.
     rows = _task_rows(db)
     links = sqlite_columns(db, "task_links")
     runs = sqlite_columns(db, "task_runs")
@@ -589,3 +590,51 @@ def read_kanban_task(hermes_home: Path, key: str, deadline: float):
         return _fit_detail(result)
     except FileNotFoundError:
         return None
+
+
+def read_kanban_board(hermes_home: Path, slug: str, deadline: float):
+    """One board's bounded card window, independent of the global snapshot window."""
+    if not isinstance(slug, str) or not BOARD_SLUG.fullmatch(slug):
+        return None, "invalid_board"
+    if time.monotonic() >= deadline:
+        return None, "read_timeout"
+    registry, registry_limited = board_registry(Path(hermes_home), deadline)
+    selected = next((entry for entry in registry if entry[0] == slug), None)
+    if selected is None:
+        return None, "board_registry_incomplete" if registry_limited else "unknown_board"
+    _, path, archived, name = selected
+    counts, records, limited, limits = None, [], False, []
+    try:
+        with open_db(path, deadline) as db:
+            db.text_factory = lambda data: data.decode("utf-8", errors="replace")
+            db.execute("BEGIN")
+            counts = _board_counts(db)
+            if archived:
+                limits.append("Archived board cards are excluded; counters remain exact.")
+            else:
+                records, limited = _read_board(db, slug, deadline)
+    except (OSError, ValueError, sqlite3.Error):
+        if counts is None:
+            return None, "read_timeout" if time.monotonic() >= deadline else "board_unavailable"
+        limited = True
+        limits.append("Card collection exceeded its deadline." if time.monotonic() >= deadline
+                      else "Some card data could not be read.")
+    timed_out = time.monotonic() >= deadline
+    if timed_out and not archived:
+        limited = True
+        if "Card collection exceeded its deadline." not in limits:
+            limits.append("Card collection exceeded its deadline.")
+    records.sort(key=lambda item: (-item[0], item[1]["id"]))
+    tasks = [task for _, task in records]
+    result = _board_entry(slug, name, archived, counts)
+    truncated = limited or len(tasks) < result["total"]
+    if not archived and truncated and not limits:
+        limits.append(f"At most {MAX_TASKS_PER_BOARD} recent cards are returned; some records or details exceed collection limits.")
+    result.update(tasks=tasks, count=len(tasks), truncated=truncated,
+                  status="partial" if truncated else "available", limits=limits)
+    while tasks and len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_TASK_DETAIL_BYTES:
+        tasks.pop()
+        result.update(count=len(tasks), truncated=True, status="partial")
+        if "Card response reached its byte budget." not in limits:
+            limits.append("Card response reached its byte budget.")
+    return result, "ok"
