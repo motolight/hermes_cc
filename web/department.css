@@ -1,0 +1,60 @@
+/* Department canvas: fixed card geometry mirrors layoutTree in graph.js. */
+.hcc-graph-layout:has(.is-department) { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.hcc-graph-layout:has(.is-department) > .hcc-resizer { display: none; }
+.hcc-graph-layout:has(.is-department) > .hcc-graph-side { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); max-height: 430px; }
+.is-department .hcc-graph-stage { background: radial-gradient(ellipse at 50% 0, #172b4659, transparent 55%), radial-gradient(circle,#9bb4cf20 1px,transparent 1px) #0b111c; background-size: 100% 100%,24px 24px; --field-line: #6d8bac0c; }
+.is-department .hcc-panel-title { min-height: 60px; padding: 18px 22px; background: color-mix(in srgb,var(--panel) 90%,#162a43); }
+.is-department .hcc-panel-title h2 { font-size: 14px; letter-spacing: -.01em; }
+.hcc-dept-node { position: absolute; transform: translate(-50%,-50%); box-sizing: border-box; width: 246px; height: 188px; border: 1px solid #334258; border-radius: 12px; background: linear-gradient(140deg,#1b2636,#151e2c); box-shadow: 0 6px 20px #0003; color: #e6edf7; padding: 12px; overflow: hidden; }
+.hcc-dept-node.is-lead { border-color: #537bc0; background: linear-gradient(135deg,#223759,#18273d); box-shadow: 0 0 30px #4e8bd51a; }
+.hcc-dept-node.is-selected { border-color: #95bbff; box-shadow: 0 0 0 2px #729de72e,0 8px 26px #0004; }
+.hcc-dept-caption { position: absolute; color: #7a8ea9; font: 9px var(--mono); letter-spacing: .12em; pointer-events: none; }
+.hcc-legend .kind-ownership i { background: #61728b; }
+.hcc-dept-node.is-executor { height: 132px; border-left: 3px solid #8a81be; background: linear-gradient(135deg,#232637,#171e2b); }
+.hcc-dept-node[data-graph-node-kind="subagent"] { border-left-color: #6eb6b0; }
+.hcc-dept-person { color: inherit; display: flex; align-items: center; gap: 10px; text-align: left; width: 100%; padding: 0; background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
+.hcc-dept-person > .hcc-avatar { flex: 0 0 auto; }
+.hcc-dept-person .node-label { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.hcc-dept-person .node-label strong { font: 650 14px/1.2 var(--font,system-ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hcc-dept-person .node-label small { color: #94a5bc; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hcc-dept-person .node-status { flex: 0 0 auto; height: 6px; width: 6px; border-radius: 50%; background: var(--status,#7b899e); }
+.hcc-dept-state { display: flex; gap: 6px; align-items: center; color: #b6c4d7; margin-top: 12px; font-size: 11px; height: 16px; }
+.hcc-dept-state > span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hcc-dept-state > i { flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: #7d8ca2; }
+.hcc-dept-state > time { font: 10px var(--mono); color: #9cacc2; }
+.hcc-dept-progress { display: flex; align-items: center; gap: 5px; color: #7f91ac; font-size: 10px; margin: 8px 0 0; }
+.hcc-dept-progress strong { font-weight: 400; color: #b4c1d3; }
+.hcc-dept-progress > span { margin-left: auto; color: #b4a8e8; }
+.hcc-dept-task { box-sizing: border-box; display: grid; gap: 5px; width: 100%; text-align: left; padding: 9px 10px; margin-top: 12px; border: 1px solid #536e913b; border-radius: 7px; background: #0c152285; color: #d3e2f5; cursor: pointer; min-width: 0; }
+.hcc-dept-task small { display: flex; align-items: center; gap: 8px; color: #819cbf; font: 9px var(--mono); white-space: nowrap; overflow: hidden; }
+.hcc-dept-task small svg { margin-left: auto; flex: 0 0 auto; }
+.hcc-dept-task strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 500; }
+.hcc-dept-task:not(.is-empty):hover { background: #243a57; border-color: #6e9bd7; }
+.hcc-dept-task.is-empty { border-color: transparent; background: #0b142440; cursor: default; color: #7f91a9; }
+.is-executor .hcc-dept-person .hcc-avatar { --avatar-size: 28px !important; }
+.is-executor .hcc-dept-person .node-label strong { font-size: 12px; }
+.is-executor .hcc-dept-person .node-label small { font-size: 9px; }
+.is-executor .hcc-dept-state { margin-top: 8px; }
+.is-executor .hcc-dept-task { margin-top: 8px; padding: 5px 8px; gap: 3px; }
+.hcc-dept-node[data-state="generating"] .hcc-dept-state, .hcc-dept-node[data-state="working"] .hcc-dept-state, .hcc-dept-node[data-state="executing_command"] .hcc-dept-state { color: #82d3b3; }
+.hcc-dept-node[data-state="generating"] .hcc-dept-state i, .hcc-dept-node[data-state="working"] .hcc-dept-state i, .hcc-dept-node[data-state="executing_command"] .hcc-dept-state i { background: #6bd2aa; box-shadow: 0 0 7px #6bd2aa50; }
+.hcc-dept-node[data-state^="waiting"] .hcc-dept-state { color: #dfc28a; }
+.hcc-dept-node[data-state="stalled"], .hcc-dept-node[data-state="suspected_stall"], .hcc-dept-node[data-state="blocked"] { border-color: #a76468; }
+.hcc-dept-node[data-state="stalled"] .hcc-dept-state, .hcc-dept-node[data-state="suspected_stall"] .hcc-dept-state, .hcc-dept-node[data-state="blocked"] .hcc-dept-state { color: #ef9b9f; }
+.is-department .hcc-hierarchy { stroke: #516681; stroke-width: 1; opacity: .35; }
+.hcc-world-svg .hcc-edge.is-live > path:not(.hcc-edge-hit) { animation: hcc-flow 1.05s linear 4; }
+.is-department .hcc-edge.is-past { opacity: .14; }
+.is-department .hcc-edge:hover { opacity: 1; }
+.is-department .hcc-map-message { width: 224px; height: 25px; padding: 5px 8px; border-radius: 6px; box-sizing: border-box; overflow: hidden; font-size: 9px; animation: dept-message 6s ease both; }
+.is-department .hcc-map-message > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.is-department .hcc-map-message > strong { display: none; }
+@keyframes dept-message { 0% { opacity: 0; } 12%,80% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
+.hcc-dept-person:focus-visible, .hcc-dept-task:focus-visible { outline: 2px solid #a7cbff; outline-offset: 3px; }
+[data-theme="light"] .is-department .hcc-graph-stage { background-color: #edf2f8; }
+[data-theme="light"] .hcc-dept-node { background: #fff; border-color: #b5c5d9; color: #25364e; box-shadow: 0 5px 18px #3f587e12; }
+[data-theme="light"] .hcc-dept-node.is-lead { background: #e8f0fc; border-color: #6e96cf; }
+[data-theme="light"] .hcc-dept-person .node-label small, [data-theme="light"] .hcc-dept-state, [data-theme="light"] .hcc-dept-progress, [data-theme="light"] .hcc-dept-progress strong { color: #516983; }
+[data-theme="light"] .hcc-dept-task { background: #f0f5fb; color: #28466a; }
+[data-theme="light"] .hcc-dept-task:not(.is-empty):hover { background: #dfebfb; }
+@media (max-width: 700px) { .hcc-graph-layout:has(.is-department) > .hcc-graph-side { display: flex; max-height: none; } .is-department .hcc-panel-title { padding: 14px; } .is-department .hcc-graph-subline { font-size: 10px; } }
+@media (prefers-reduced-motion: reduce) { .hcc-world-svg .hcc-edge.is-live > path:not(.hcc-edge-hit), .is-department .hcc-map-message { animation: none; } }

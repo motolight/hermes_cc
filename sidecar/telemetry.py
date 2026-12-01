@@ -701,6 +701,7 @@ def collect_gpu(origin=None, user=None):
             continue
         index, name, utilization, used, total, temperature, power = (value.strip() for value in row)
         gpu = {
+            "host": origin.host if user and origin is not None else "localhost",
             "id": str(int(index)), "name": name if re.fullmatch(r"[A-Za-z0-9 ._()+-]{1,100}", name) else "NVIDIA GPU",
             "utilization": number(utilization, 100), "memoryUsed": number(used), "memoryTotal": number(total),
             "temperature": number(temperature), "power": number(power),

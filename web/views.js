@@ -33,6 +33,10 @@ const kinds = {
   tool: ['Tool event', 'Событие инструмента'], tool_call: ['Tool call', 'Вызов инструмента'],
   tool_result: ['Tool result', 'Результат инструмента'],
   approval: ['Approval', 'Согласование'],
+  comment: ['Comment', 'Комментарий'], created: ['Task created', 'Задача создана'],
+  claimed: ['Assignment', 'Назначение'], promoted: ['Status change', 'Изменение статуса'],
+  bound: ['Worker attached', 'Воркер подключён'], job: ['Pi job', 'Задание Pi'],
+  rework: ['Returned for rework', 'Возврат на доработку'],
 };
 
 function label(ctx, value, dictionary = states) {
@@ -330,15 +334,22 @@ function issueReason(ctx, agent) {
     || (attentionStates.has(agent.status) ? label(ctx, agent.status) : null);
 }
 
+function currentTask(agent) {
+  const task = agent.current_task || agent.task;
+  return task && typeof task === 'object' ? task : null;
+}
+
 function agentDetails(ctx, agent) {
   const state = String(agent.state || '').toLowerCase();
   const activity = activityText(ctx, agent.activity);
+  const task = currentTask(agent);
+  const ref = taskReference(task?.board, task?.id);
   return `${status(ctx, statusValue(agent))}${fields(ctx, [
     [ctx.t('Kind', 'Тип'), label(ctx, agent.kind, kinds)], [ctx.t('Role', 'Роль'), agent.role],
     ...(Object.hasOwn(stateLabels, state)
       ? [[ctx.t('State', 'Состояние'), ctx.t(...stateLabels[state])]] : []),
     [ctx.t('Model', 'Модель'), agent.model], [ctx.t('Profile', 'Профиль'), agent.profile],
-    [ctx.t('Task', 'Задача'), agent.task], [ctx.t('Project', 'Проект'), agent.project],
+    [ctx.t('Task', 'Задача'), task?.title || (typeof agent.task === 'string' ? agent.task : null)], [ctx.t('Project', 'Проект'), agent.project],
     [ctx.t('Team', 'Команда'), agent.team], [ctx.t('Session', 'Сессия'), agent.session],
     [ctx.t('Started', 'Запуск'), shortDate(ctx, agent.startedAt, true)], [ctx.t('Last activity', 'Последняя активность'), shortDate(ctx, agent.issue?.lastActivityAt || agent.lastActivityAt || agent.updatedAt, true)],
     [ctx.t('Elapsed', 'Длительность'), observedDuration(ctx, agent, isCurrentWork(agent))],
@@ -347,7 +358,7 @@ function agentDetails(ctx, agent) {
     [ctx.t('Pi job', 'Задание Pi'), agent.jobId],
   ])}${section(ctx, ctx.t('Needs attention', 'Требует внимания'), issueReason(ctx, agent) ? fields(ctx, [
     [ctx.t('Reason', 'Причина'), issueReason(ctx, agent)], [ctx.t('Since', 'С какого времени'), shortDate(ctx, agent.issue?.at || agent.issue?.since, true)],
-  ]) : '')}${textBlock(ctx, agent.detail)}${link(ctx, agent.href || agent.sessionHref, ctx.t('Open native session', 'Открыть сессию'))}`;
+  ]) : '')}${textBlock(ctx, agent.detail)}<div class="hv-links">${ref ? taskButton(ctx, ref, ctx.t('Open task history', 'Открыть историю задачи')) : ''}${link(ctx, agent.href || agent.sessionHref, ctx.t('Open native session', 'Открыть сессию'))}</div>`;
 }
 
 function teamView(ctx, filter) {
@@ -371,7 +382,7 @@ function teamView(ctx, filter) {
   ];
   const all = groups[mode];
   const results = latest(all, 'updatedAt').filter((row) => match(row, filter, ['kind'], [
-    row.name, row.id, row.role, row.task, row.project, row.team, row.model, row.profile, row.session, row.lastAction, issueReason(ctx, row),
+    row.name, row.id, row.role, currentTask(row)?.title || row.task, currentTask(row)?.board, row.project, row.team, row.model, row.profile, row.session, row.lastAction, issueReason(ctx, row),
   ]) && (!filter.status || statusValue(row) === filter.status));
   if (mode === 'live') results.sort((a, b) => Number(b.kind === 'profile') - Number(a.kind === 'profile'));
   const limit = filter.teamLimit || 50;
@@ -388,11 +399,13 @@ function teamView(ctx, filter) {
     // finished a tool call and is already processing the next context shows both.
     const actionLine = lastAction(ctx, agent);
     const activityLine = activityText(ctx, agent.activity);
-    const workLine = activityLine && activityLine !== actionLine ? `${actionLine} · ${activityLine}` : actionLine;
+    const workLine = [actionLine, activityLine !== actionLine ? activityLine : ''].filter(Boolean).join(' · ');
+    const task = currentTask(agent);
+    const taskTitle = task?.title || (typeof agent.task === 'string' ? agent.task : null) || agent.title;
     return `<article class="hv-team-entry">
       <button type="button" class="hv-team-row" data-hv-inspect="${key}:${position}">
         <span class="hv-agent-head">${ctx.avatar(agent)}<span class="hv-agent-title"><strong>${display(ctx, agent.name || agent.id)}</strong><small>${display(ctx, agent.role || label(ctx, agent.kind, kinds))}</small></span></span>
-        <span class="hv-team-work"><strong>${display(ctx, agent.task || agent.title)}</strong><small>${display(ctx, workLine)}</small></span>
+        <span class="hv-team-work"><strong>${display(ctx, taskTitle)}</strong><small>${display(ctx, [task?.board, workLine].filter(Boolean).join(' · '))}</small></span>
         <span class="hv-team-model">${display(ctx, agent.model)}</span><span class="hv-team-duration">${ctx.esc(observedDuration(ctx, agent, currentIds.has(agent.id) && isCurrentWork(agent)))}</span>
         <time class="hv-team-time">${ctx.esc(lastActivity)}</time>${status(ctx, statusValue(agent))}<span class="hv-team-arrow" aria-hidden="true">↗</span>
       </button>
@@ -417,6 +430,7 @@ function eventDetails(ctx, event) {
     ...list(ctx.data.communications).map((row, index) => ({row, key: 'communications', index}))];
   const related = thread ? latest(stream.filter(({row}) => row !== event && (row.thread || row.chainId) === thread && communicationChannel(row) === communicationChannel(event)), 'at').reverse() : [];
   const chain = related.map(({row, key, index}) => `<li><time>${ctx.esc(shortDate(ctx, row.at, true))}</time>${inspectButton(ctx, key, index, row.title || label(ctx, row.kind, kinds))}<small>${eventRoute(ctx, row)}</small></li>`).join('');
+  const task = eventTaskReference(event);
   return `${fields(ctx, [
     [ctx.t('Event', 'Событие'), label(ctx, event.kind, kinds)],
     [ctx.t('Time', 'Время'), shortDate(ctx, event.at, true)],
@@ -424,9 +438,10 @@ function eventDetails(ctx, event) {
     [ctx.t('To', 'Кому'), eventParty(ctx, event, 'to')],
     [ctx.t('Project', 'Проект'), event.project], [ctx.t('Team', 'Команда'), event.team], [ctx.t('Session', 'Сессия'), event.session],
     [ctx.t('Thread', 'Цепочка'), thread], [ctx.t('Task', 'Задача'), event.task], [ctx.t('Board', 'Доска'), event.board],
+    [ctx.t('Pi job', 'Задание Pi'), event.job_id || event.jobId],
   ].filter(([, value]) => value))}${textBlock(ctx, event.body || event.detail)}${event.reason !== event.body && event.reason !== event.detail ? section(ctx, ctx.t('Reason', 'Причина'), textBlock(ctx, event.reason)) : ''}
     ${section(ctx, ctx.t('Related messages', 'Сообщения цепочки'), chain ? `<ol class="hv-detail-list hv-chain">${chain}</ol>` : '')}
-    <div class="hv-links">${link(ctx, event.href, ctx.t('Open native session', 'Открыть сессию'))}${link(ctx, event.replyHref, ctx.t('Open conversation with recipient', 'Открыть диалог с получателем'))}</div>`;
+    <div class="hv-links">${task?.board ? taskButton(ctx, task, ctx.t('Open task history', 'Открыть историю задачи')) : ''}${link(ctx, event.href, ctx.t('Open native session', 'Открыть сессию'))}${link(ctx, event.replyHref, ctx.t('Open conversation with recipient', 'Открыть диалог с получателем'))}</div>`;
 }
 
 function communicationChannel(event) {
@@ -436,11 +451,36 @@ function communicationChannel(event) {
     ? 'communication' : 'technical';
 }
 
+function taskReference(board, value) {
+  if (typeof value !== 'string' || !value) return null;
+  const separator = value.indexOf(':');
+  if (separator > 0) {
+    const slug = value.slice(0, separator);
+    const id = value.slice(separator + 1);
+    if (id && (!board || slug === board)) return {board: slug, id, key: value};
+    return null;
+  }
+  return {board, id: value, key: board ? `${board}:${value}` : value};
+}
+
+function eventTaskReference(event) {
+  const id = event.task_id || event.task;
+  return event.board || (typeof id === 'string' && id.includes(':')) ? taskReference(event.board, id) : null;
+}
+
+function taskButton(ctx, ref, title) {
+  return `<button type="button" class="hv-inline-action" data-hv-task="${ctx.esc(ref.key)}">${display(ctx, title)} <span aria-hidden="true">↗</span></button>`;
+}
+
 // External triggers arrive without a sender; an empty endpoint would otherwise
 // drop out of the route and leave the reader guessing.
 function eventParty(ctx, event, side) {
   const id = side === 'from' ? event.from : event.to;
   const other = side === 'from' ? event.to : event.from;
+  const typed = side === 'from' ? event.from_id : event.to_id;
+  if (typeof typed === 'string' && typed.startsWith('pi_job:')) {
+    return `${ctx.t('Pi job', 'Задание Pi')} ${typed.slice('pi_job:'.length)}`;
+  }
   const named = (side === 'from' ? event.fromName : event.toName) || agentName(ctx, id);
   // agentName echoes an identifier back when no record carries it; a route must not.
   if (named && named !== String(id ?? '')) return named;
@@ -494,7 +534,7 @@ function eventRow(ctx, event, key, index) {
       <time>${ctx.esc(shortDate(ctx, event.at))}</time><span class="hv-event-mark" aria-hidden="true"></span><span class="hv-event-main">
         <span class="hv-event-route">${eventRoute(ctx, event)}</span><span class="hv-event-title">${display(ctx, event.title || label(ctx, event.kind, kinds))}</span>
         ${preview ? `<span class="hv-event-preview">${display(ctx, preview)}</span>` : ''}
-      </span><span class="hv-event-tags">${tags(ctx, [label(ctx, event.kind, kinds), event.project, event.team])}</span><span class="hv-event-arrow" aria-hidden="true">↗</span>
+      </span><span class="hv-event-tags">${tags(ctx, [event.active === true ? ctx.t('Active', 'Активное') : null, label(ctx, event.kind, kinds), event.board || event.project, event.team])}</span><span class="hv-event-arrow" aria-hidden="true">↗</span>
     </button>`;
 }
 
@@ -504,16 +544,20 @@ function communicationView(ctx, filter) {
   const visible = stream.map(({row}) => row);
   const byEndpoint = new Map();
   for (const {row} of stream) {
-    for (const [id, name] of [[row.from, row.fromName], [row.to, row.toName]]) {
-      const key = endpointKey(ctx, id);
+    for (const side of ['from', 'to']) {
+      const id = row[side];
+      const typedId = row[`${side}_id`];
+      const name = typedId ? eventParty(ctx, row, side) : row[`${side}Name`];
+      const key = endpointKey(ctx, typedId || id);
       if (!key) continue;
       const known = byEndpoint.get(key);
-      if (!known || (!known.name && name)) byEndpoint.set(key, {id: String(id), name});
+      if (!known || (!known.name && name)) byEndpoint.set(key, {id: String(id || typedId), name});
     }
   }
   const endpoints = [...byEndpoint.entries()]
     .map(([key, {id, name}]) => [key, endpointLabel(ctx, id, name, channel)]).sort((a, b) => String(a[1]).localeCompare(String(b[1])));
-  const results = stream.filter(({row}) => match(row, filter, ['kind', 'session'], [row.title, row.body, row.detail, row.reason, row.fromName || agentName(ctx, row.from), row.toName || agentName(ctx, row.to), row.project, row.team, row.session, row.thread, row.task, row.board]) && (!filter.agent || [endpointKey(ctx, row.from), endpointKey(ctx, row.to)].includes(filter.agent)));
+  const results = stream.filter(({row}) => match(row, filter, ['kind', 'session', 'board'], [row.title, row.body, row.detail, row.reason, eventParty(ctx, row, 'from'), eventParty(ctx, row, 'to'), row.project, row.team, row.session, row.thread, row.task, row.board, row.job_id || row.jobId])
+    && (!filter.agent || [endpointKey(ctx, row.from_id || row.from), endpointKey(ctx, row.to_id || row.to)].includes(filter.agent)));
   // The message feed is read as conversations, so records of one thread stay together
   // inside their day; the technical log keeps the plain chronological order.
   const days = new Map();
@@ -541,8 +585,9 @@ function communicationView(ctx, filter) {
   }
   const modes = [['communication', ctx.t('Agent messages', 'Сообщения агентов')], ['technical', ctx.t('Technical log', 'Технический журнал')]];
   const unreadable = !ctx.demo && !ctx.loading && !ctx.data.access;
+  const sourceIds = channel === 'communication' ? ['hermes', 'pi', 'comms'] : ['hermes', 'pi'];
   const incomplete = !ctx.demo && !visible.length && list(ctx.data.sources).some(source =>
-    ['hermes', 'pi'].includes(source.id) && source.status !== 'available');
+    sourceIds.includes(source.id) && source.status !== 'available');
   const noEvents = unreadable ? empty(ctx, ctx.t('Event stream unavailable', 'Лента событий недоступна'),
     ctx.t('Waiting for a successful update from WebUI and HCC.', 'Ожидается успешное обновление от WebUI и HCC.'))
     : incomplete ? empty(ctx, ctx.t('No events in the available records', 'В доступных записях нет событий'),
@@ -552,6 +597,7 @@ function communicationView(ctx, filter) {
   return `<div class="hv-page"><div class="hv-view-switch">${segment(ctx, 'channel', channel, modes, ctx.t('Event stream', 'Поток событий'))}</div>${toolbar(ctx, filter, ctx.t('Search events and agents…', 'Поиск по событиям и агентам…'), [
     select(ctx, filter, 'kind', ctx.t('Event', 'Событие'), optionsFor(visible, 'kind', (value) => label(ctx, value, kinds))),
     select(ctx, filter, 'agent', ctx.t('Agent', 'Агент'), endpoints),
+    visible.some(row => row.board) ? select(ctx, filter, 'board', ctx.t('Board', 'Доска'), optionsFor(visible, 'board')) : '',
     select(ctx, filter, 'session', ctx.t('Session', 'Сессия'), optionsFor(visible, 'session')),
   ])}${panel(ctx, modes.find(([value]) => channel === value)[1], results.length ? `<div class="hv-timeline">${rows}</div>` : noEvents,
     unreadable || incomplete ? '' : `${results.length} / ${visible.length}`)}</div>`;
@@ -592,11 +638,12 @@ function taskDetails(ctx, task) {
   const dependencies = (value) => taskDependencies(value).items.map((dependency) => {
     const record = dependency && typeof dependency === 'object' ? dependency : {id: dependency};
     const id = record.id ?? record.taskId;
-    const related = id == null ? null : tasks.find((item) => String(item.id) === String(id));
+    const ref = taskReference(task.board, id);
+    const related = ref ? tasks.find((item) => taskReference(item.board, item.id)?.key === ref.key) : null;
     const href = record.href || record.url || related?.href || safeLink(id);
     const title = related?.title || record.title || id || ctx.t('Task', 'Задача');
-    const action = related || (typeof ctx.taskDetail === 'function' && typeof id === 'string' && record.available !== false)
-      ? `<button type="button" class="hv-inline-action" data-hv-task="${ctx.esc(id)}">${display(ctx, title)} <span aria-hidden="true">↗</span></button>`
+    const action = ref && (related || (typeof ctx.taskDetail === 'function' && record.available !== false))
+      ? taskButton(ctx, ref, title)
       : link(ctx, href, title) || display(ctx, title);
     return `<li><div class="hv-detail-meta">${action}${related?.status || record.status ? status(ctx, related?.status || record.status) : ''}</div></li>`;
   }).join('');
@@ -607,14 +654,6 @@ function taskDetails(ctx, task) {
     return `<li><div class="hv-detail-meta">${attempt.status ? status(ctx, attempt.status) : ''}<strong>${display(ctx, attempt.title || attempt.id)}</strong><time>${ctx.esc([started, ended].filter(Boolean).join(' → ') || shortDate(ctx, attempt.at, true))}</time></div>
       ${textBlock(ctx, attempt.result || attempt.summary || attempt.body)}${textBlock(ctx, attempt.error || attempt.reason || attempt.blockedReason)}
       <div class="hv-detail-meta">${tags(ctx, [attempt.assignee || attempt.worker || attempt.profile, attempt.step, attempt.outcome, attempt.session, attempt.job])}${link(ctx, attempt.sessionHref, ctx.t('Open session', 'Открыть сессию'))}</div></li>`;
-  }).join('');
-  const entries = (items) => list(items).map((entry) => {
-    if (typeof entry !== 'object' || !entry) return `<li>${textBlock(ctx, entry)}</li>`;
-    const at = entry.at || entry.createdAt || entry.updatedAt;
-    const attributes = entry.details && typeof entry.details === 'object' ? Object.entries(entry.details).map(([name, value]) => `${name.replaceAll('_', ' ')} · ${Array.isArray(value) ? value.join(', ') : value}`) : [];
-    return `<li><div class="hv-detail-meta">${tags(ctx, [entry.author || entry.actor, entry.kind || entry.type || entry.status, entry.runId])}${at ? `<time>${ctx.esc(shortDate(ctx, at, true))}</time>` : ''}</div>
-      ${textBlock(ctx, entry.body || entry.text || entry.message || entry.summary || entry.detail || entry.content)}
-      <div class="hv-detail-meta">${tags(ctx, attributes)}</div></li>`;
   }).join('');
   const details = [
     [ctx.t('Task ID', 'ID задачи'), task.id], [ctx.t('Assignee', 'Назначено'), agentName(ctx, task.assignee)],
@@ -643,7 +682,7 @@ function taskDetails(ctx, task) {
     [ctx.t('Last action', 'Последнее действие'), latestEvent?.summary || latestEvent?.kind],
     [ctx.t('Last action time', 'Время последнего действия'), latestEvent?.at && shortDate(ctx, latestEvent.at, true)],
   ].filter(([, value]) => value)) : textBlock(ctx, activity);
-  return `${status(ctx, task.status)}${fields(ctx, details)}
+  return `${fields(ctx, details)}
     ${section(ctx, ctx.t('Activity', 'Текущая деятельность'), activityContent)}
     ${section(ctx, ctx.t('Description', 'Описание'), textBlock(ctx, task.description))}
     ${section(ctx, ctx.t('Acceptance criteria', 'Критерии выполнения'), textBlock(ctx, task.criteria))}
@@ -651,9 +690,7 @@ function taskDetails(ctx, task) {
     ${section(ctx, ctx.t('Result', 'Результат'), textBlock(ctx, task.result))}
     ${listSection(ctx.t('Dependencies', 'Зависимости'), dependencies(task.dependsOn))}
     ${listSection(ctx.t('Dependent tasks', 'Зависимые задачи'), dependencies(task.dependents))}
-    ${listSection(ctx.t('Comments', 'Комментарии'), entries(task.comments))}
-    ${listSection(ctx.t('Change history', 'История изменений'), entries(task.events || task.history))}
-    ${listSection(ctx.t('Attempt history', 'История попыток'), attempts)}
+    ${listSection(ctx.t('Execution attempts', 'Попытки выполнения'), attempts)}
     ${listSection(ctx.t('Related records', 'Связанные записи'), linked)}
     ${section(ctx, ctx.t('Collection limits', 'Лимиты сбора'), list(task.limits).length ? textBlock(ctx, task.limits.join(', ')) : '')}
     <div class="hv-links">${link(ctx, task.href, ctx.t('Open native task', 'Открыть задачу'))}${link(ctx, task.sessionHref || task.session, ctx.t('Open session', 'Открыть сессию'))}
@@ -661,47 +698,146 @@ function taskDetails(ctx, task) {
     </div>`;
 }
 
+const TASK_HISTORY_PAGE = 60;
+
+function taskHeading(ctx, task) {
+  const assignee = agentName(ctx, task.assignee);
+  return `${task.status ? status(ctx, task.status) : ''}${task.board ? `<span>${display(ctx, task.board)}</span>` : ''}${assignee ? `<span>${display(ctx, assignee)}</span>` : ''}`;
+}
+
+function nativeTimeline(task) {
+  return [
+    ...list(task.comments).filter(item => item && typeof item === 'object').map(item =>
+      ({at: item.at, kind: 'comment', actor: item.author, text: item.body, source: 'kanban'})),
+    ...list(task.events || task.history).filter(item => item && typeof item === 'object').map(item =>
+      ({at: item.at || item.createdAt || item.updatedAt, kind: item.kind || item.type, actor: item.actor || item.author,
+        text: item.summary || item.text || item.detail || item.body, source: 'kanban'})),
+  ];
+}
+
+function timelineRows(ctx, entries) {
+  const sourceNames = {kanban: 'Kanban', bridge: 'Pi Bridge', comms: ctx.t('Communications', 'Коммуникации')};
+  const date = new Intl.DateTimeFormat(ctx.t('en-US', 'ru-RU'), {dateStyle: 'medium', timeStyle: 'medium'});
+  return entries.map(item => {
+    const from = agentName(ctx, item.actor);
+    const to = agentName(ctx, item.target);
+    const time = timestamp(item.at);
+    const direction = [from, to && to !== from ? to : null].filter(Boolean).map(name => display(ctx, name)).join(' <span aria-hidden="true">→</span> ');
+    const timeLabel = Number.isFinite(time) ? date.format(time) : '—';
+    const calendar = Number.isFinite(time) ? ` datetime="${new Date(time).toISOString()}"` : '';
+    return `<li class="hv-timeline-entry${item.active === true ? ' is-active' : ''}">
+      <div class="hv-detail-meta"><strong>${display(ctx, label(ctx, item.kind, kinds))}</strong><time${calendar}>${ctx.esc(timeLabel)}</time></div>
+      ${direction ? `<div class="hv-timeline-party">${direction}</div>` : ''}
+      ${textBlock(ctx, item.text)}
+      <div class="hv-detail-meta">${tags(ctx, [sourceNames[item.source] || item.source, item.active === true ? ctx.t('Active', 'Активное') : null, item.text_truncated ? ctx.t('Text shortened', 'Текст сокращён') : null])}</div>
+    </li>`;
+  }).join('');
+}
+
+function taskTimeline(ctx, state, task) {
+  const title = ctx.t('Task timeline', 'История задачи');
+  if (state.loading && !state.payload) {
+    return `<h3>${ctx.esc(title)}</h3><p class="hv-detail-loading" role="status">${ctx.esc(ctx.t('Loading task history…', 'Загружается история задачи…'))}</p>`;
+  }
+  const fallback = state.failed || ctx.demo ? nativeTimeline(task) : [];
+  const log = state.payload?.entries?.length ? state.payload.entries : fallback;
+  const active = log.filter(item => item.active === true);
+  const past = log.filter(item => item.active !== true);
+  const items = state.mode === 'active' ? active : state.mode === 'history' ? past : log;
+  const visible = latest(items, 'at').slice(0, state.limit);
+  const filters = [['all', ctx.t('All', 'Все'), log.length], ['active', ctx.t('Active', 'Активное'), active.length], ['history', ctx.t('History', 'История'), past.length]];
+  const controls = state.payload ? `<div class="hv-segment" role="group" aria-label="${ctx.esc(ctx.t('Task history filter', 'Фильтр истории задачи'))}">
+    ${filters.map(([value, name, count]) => `<button type="button" data-hv-task-scope="${value}" aria-pressed="${state.mode === value}">${ctx.esc(name)} · ${num(ctx, count)}</button>`).join('')}</div>` : '';
+  const notes = [];
+  if (state.preview) notes.push(state.loading ? ctx.t('Loading the full timeline…', 'Загружается полная история…') : ctx.t('Showing the history preview from the snapshot.', 'Показан предпросмотр истории из снимка.'));
+  if (state.failed) notes.push(ctx.t('The complete timeline is unavailable.', 'Полная история недоступна.'));
+  if (state.failed && !state.payload && fallback.length) notes.push(ctx.t('Showing records from the Kanban card.', 'Показаны записи из карточки канбана.'));
+  if (state.incomplete) notes.push(ctx.t('Source limits may have omitted events or shortened their text.', 'Из-за лимитов источника часть событий могла быть пропущена, а их текст сокращён.'));
+  if (state.cursor) notes.push(ctx.t('Older events are available.', 'Доступны более ранние события.'));
+  const noEvents = {
+    all: ctx.t('No events recorded.', 'Событий нет.'),
+    active: ctx.t('No active events in the loaded history.', 'В загруженной истории нет активных событий.'),
+    history: ctx.t('No historical events in the loaded history.', 'В загруженной истории нет завершённых событий.'),
+  };
+  const more = !state.preview && (items.length > visible.length || state.cursor);
+  return `<h3>${ctx.esc(title)}</h3>${controls}
+    ${notes.length ? `<p class="hv-detail-loading" role="status">${display(ctx, notes.join(' '))}</p>` : ''}
+    ${visible.length ? `<ol class="hv-detail-list hv-task-timeline">${timelineRows(ctx, visible)}</ol>` : !state.failed || state.payload ? `<p class="hv-detail-loading">${display(ctx, noEvents[state.mode])}</p>` : ''}
+    ${state.failed ? `<button type="button" class="hv-inline-action" data-hv-task-retry>${ctx.esc(ctx.t('Retry history', 'Повторить загрузку истории'))}</button>`
+    : more ? `<button type="button" class="hv-inline-action" data-hv-task-more${state.loading ? ' disabled' : ''}>${ctx.esc(state.loading ? ctx.t('Loading…', 'Загрузка…') : ctx.t('Show older events', 'Показать более ранние события'))}</button>` : ''}`;
+}
+
+function missionCard(ctx, task, position) {
+  const dependencies = taskDependencies(task.dependsOn).count;
+  const attempts = Array.isArray(task.attempts) ? task.attempts.length : valueOf(task.attempts);
+  const preview = (typeof task.activity === 'string' ? task.activity : task.activity?.latestEvent?.summary) || task.description;
+  return `<button type="button" class="hv-task" data-hv-inspect="tasks:${position}"><span class="hv-task-top"><span>${display(ctx, task.id)}</span>${status(ctx, task.status)}</span><strong>${display(ctx, task.title)}</strong>
+    ${preview ? `<span class="hv-task-preview">${display(ctx, preview)}</span>` : ''}
+    <span class="hv-task-tags">${tags(ctx, [agentName(ctx, task.assignee), task.board, task.project !== task.board ? task.project : null])}</span>
+    <span class="hv-task-meta">${tags(ctx, [dependencies ? `${ctx.t('Dependencies', 'Зависимости')} · ${dependencies}` : null, attempts ? `${ctx.t('Attempts', 'Попытки')} · ${attempts}` : null, task.updatedAt ? shortDate(ctx, task.updatedAt, true) : null])}</span></button>`;
+}
+
+function boardOverview(ctx, boards, filter) {
+  return boards.map(board => {
+    const counts = Object.entries(board.counts || {}).filter(([, count]) => valueOf(count) > 0);
+    const done = board.counts?.done ?? 0;
+    const archived = board.archived ? `<span class="hv-tag">${ctx.esc(ctx.t('Archived', 'В архиве'))}</span>` : '';
+    const selected = filter.board === board.slug;
+    return `<button type="button" class="hv-project" data-hv-board="${ctx.esc(board.slug)}" aria-pressed="${selected}">
+      <strong>${display(ctx, board.name || board.slug)}</strong>${archived}
+      ${board.name && board.name !== board.slug ? `<small>${display(ctx, board.slug)}</small>` : ''}
+      <small>${ctx.esc(ctx.t('Completed', 'Завершено'))} ${num(ctx, done)} / ${num(ctx, board.total)} · ${ctx.esc(ctx.t('Open', 'Открыто'))} ${num(ctx, board.open)}</small>
+      <span class="hv-task-tags">${tags(ctx, counts.map(([key, count]) => `${label(ctx, key)} ${num(ctx, count)}`))}</span>
+      ${board.total > 0 ? `<progress value="${done}" max="${board.total}" aria-label="${ctx.esc(ctx.t('Tasks completed', 'Задач завершено'))}"></progress>` : ''}
+    </button>`;
+  }).join('');
+}
+
 function missionView(ctx, filter) {
   const tasks = list(ctx.data.tasks);
   const filtered = latest(tasks, 'updatedAt').filter((row) => match(row, filter, ['status', 'board', 'team', 'project', 'assignee'], [row.id, row.title, row.description, agentName(ctx, row.assignee), row.project, row.team, row.board]));
-  const projects = new Map();
-  for (const task of filtered) {
-    const name = task.project || task.board;
-    if (!name || lane(task.status) === 'archived') continue;
-    if (!projects.has(name)) projects.set(name, { done: 0, total: 0 });
-    const progress = projects.get(name);
-    progress.total += 1;
-    if (lane(task.status) === 'done') progress.done += 1;
-  }
-  const progress = [...projects].map(([name, { done, total }]) =>
-    `<div class="hv-project"><strong>${display(ctx, name)}</strong><span>${ctx.esc(ctx.t('Completed', 'Завершено'))} ${done} / ${total}</span><progress value="${done}" max="${total}"></progress></div>`
-  ).join('');
-  const counts = new Map(lanes.map(([key]) => [key, filtered.filter((task) => lane(task.status) === key)]));
-  const columns = lanes.filter(([key]) => (key !== 'archived' || filter.showArchived || filter.status === 'archived') && (counts.get(key).length || (filter.showEmpty && key !== 'other')));
+  const boards = list(ctx.data.boards);
+  const boardOptions = new Map(optionsFor(tasks, 'board'));
+  for (const {slug, name} of boards) boardOptions.set(slug, name && name !== slug ? `${name} (${slug})` : slug);
+  const selectedBoard = boards.find(board => board.slug === filter.board);
+  const shown = filtered.filter(task => lane(task.status) !== 'archived' || filter.showArchived || filter.status === 'archived');
+  const counts = new Map(lanes.map(([key]) => [key, shown.filter(task => lane(task.status) === key)]));
+  const columns = lanes.filter(([key]) => counts.get(key).length || (filter.showEmpty && key !== 'other' && (key !== 'archived' || filter.showArchived)));
   const widths = [['compact', ctx.t('Compact', 'Узкие')], ['standard', ctx.t('Standard', 'Обычные')], ['wide', ctx.t('Wide', 'Широкие')]];
-  const width = filter.width || 'standard';
+  const width = widths.some(([value]) => value === filter.width) ? filter.width : 'standard';
+  const mode = filter.missionLayout || 'columns';
+  const layout = [['columns', ctx.t('Columns', 'Колонки')], ['list', ctx.t('List', 'Список')]];
   const board = columns.map(([key, en, ru, tone]) => {
     const items = counts.get(key);
-    const cards = items.map((task) => {
-      const dependencies = taskDependencies(task.dependsOn).count;
-      const attempts = Array.isArray(task.attempts) ? task.attempts.length : valueOf(task.attempts);
-      return `<button type="button" class="hv-task" data-hv-inspect="tasks:${tasks.indexOf(task)}"><span class="hv-task-top"><span>${display(ctx, task.id)}</span>${status(ctx, task.status)}</span><strong>${display(ctx, task.title)}</strong>
-        ${task.description || task.activity ? `<span class="hv-task-preview">${display(ctx, task.activity || task.description)}</span>` : ''}
-        <span class="hv-task-tags">${tags(ctx, [agentName(ctx, task.assignee), task.project])}</span>
-        <span class="hv-task-meta">${tags(ctx, [dependencies ? `${ctx.t('Dependencies', 'Зависимости')} · ${dependencies}` : null, attempts ? `${ctx.t('Attempts', 'Попытки')} · ${attempts}` : null, task.updatedAt ? shortDate(ctx, task.updatedAt, true) : null])}</span></button>`;
-    }).join('');
+    const cards = items.map(task => missionCard(ctx, task, tasks.indexOf(task))).join('');
     return `<section class="hv-lane hv-tone-${tone}"><header><span aria-hidden="true"></span><h3>${ctx.esc(ctx.t(en, ru))}</h3><small>${items.length}</small></header><div>${cards || `<p class="hv-lane-empty">${ctx.esc(ctx.t('No tasks', 'Нет задач'))}</p>`}</div></section>`;
   }).join('');
+  const hasCards = shown.length || (mode === 'columns' && columns.length);
+  const cardList = mode === 'list'
+    ? `<div class="hv-mission-list">${shown.map(task => missionCard(ctx, task, tasks.indexOf(task))).join('')}</div>`
+    : `<div class="hv-board-scroll"><div class="hv-board hv-board-${width}" id="hv-board" data-board="${ctx.esc(filter.board || '')}" tabindex="0" role="region" aria-label="${ctx.esc(ctx.t('Kanban columns', 'Колонки канбана'))}">${board}</div></div>`;
+  const emptyList = selectedBoard?.total > 0 && !tasks.some(task => task.board === selectedBoard.slug)
+    ? empty(ctx, ctx.t('No cards in the current snapshot', 'В текущем снимке нет карточек'), ctx.t('Board totals are available above.', 'Общие счётчики доски доступны выше.'))
+    : dataEmpty(ctx, tasks, ctx.t('No Kanban tasks', 'Нет задач в канбане'), ctx.t('Tasks appear here when a Hermes Kanban source is available.', 'Задачи появятся здесь, когда станет доступен источник канбана Hermes.'));
+  const boardTotal = selectedBoard?.total ?? (!filter.board && boards.length ? boards.reduce((total, item) => total + (valueOf(item.total) ?? 0), 0) : null);
+  const loaded = filter.board ? tasks.filter(task => task.board === filter.board).length : tasks.length;
+  const countLabel = boardTotal === null ? '' : `${ctx.t('Cards in snapshot', 'Карточек в снимке')} ${num(ctx, loaded)} / ${num(ctx, boardTotal)}`;
   return `<div class="hv-page">${toolbar(ctx, filter, ctx.t('Search tasks and assignees…', 'Поиск по задачам и исполнителям…'), [
     select(ctx, filter, 'status', ctx.t('Status', 'Статус'), optionsFor(tasks, 'status', (value) => label(ctx, value))),
-    select(ctx, filter, 'board', ctx.t('Board', 'Доска'), optionsFor(tasks, 'board')),
+    select(ctx, filter, 'board', ctx.t('Board', 'Доска'), [...boardOptions].sort((a, b) => a[1].localeCompare(b[1]))),
     tasks.some(task => task.team) ? select(ctx, filter, 'team', ctx.t('Team', 'Команда'), optionsFor(tasks, 'team')) : '',
     select(ctx, filter, 'project', ctx.t('Project', 'Проект'), optionsFor(tasks, 'project')),
     select(ctx, filter, 'assignee', ctx.t('Assignee', 'Исполнитель'), optionsFor(tasks, 'assignee', (value) => agentName(ctx, value))),
-    select(ctx, {width}, 'width', ctx.t('Column width', 'Ширина колонок'), widths, ''),
-  ])}${progress ? panel(ctx, ctx.t('Project progress', 'Прогресс проектов'), `<div class="hv-projects">${progress}</div>`) : ''}
-  ${panel(ctx, ctx.t('Hermes Kanban', 'Канбан Hermes'), `<div class="hv-board-options">${toggle(ctx, 'showEmpty', ctx.t('Show empty columns', 'Показывать пустые колонки'), filter.showEmpty)}${toggle(ctx, 'showArchived', ctx.t('Show archive', 'Показывать архив'), filter.showArchived)}</div>`
-    + (columns.length ? `<div class="hv-board hv-board-${ctx.esc(width)}" id="hv-board" tabindex="0" role="region" aria-label="${ctx.esc(ctx.t('Kanban columns', 'Колонки канбана'))}">${board}</div>` : dataEmpty(ctx, tasks, ctx.t('No Kanban tasks', 'Нет задач в канбане'), ctx.t('Tasks appear here when a Hermes Kanban source is available.', 'Задачи появятся здесь, когда станет доступен источник канбана Hermes.'))), `${columns.reduce((total, [key]) => total + counts.get(key).length, 0)} / ${tasks.length}`)}</div>`;
+    mode === 'columns' ? select(ctx, {width}, 'width', ctx.t('Column width', 'Ширина колонок'), widths, '') : '',
+  ])}${boards.length ? panel(ctx, ctx.t('Kanban boards', 'Доски канбана'), `<div class="hv-projects">${boardOverview(ctx, boards, filter)}</div>`) : ''}
+  ${panel(ctx, selectedBoard?.name || filter.board || ctx.t('Task cards', 'Карточки задач'), `<div class="hv-board-options">
+    ${segment(ctx, 'missionLayout', mode, layout, ctx.t('Task layout', 'Вид карточек'))}
+    ${mode === 'columns' ? toggle(ctx, 'showEmpty', ctx.t('Show empty columns', 'Показывать пустые колонки'), filter.showEmpty) : ''}
+    ${toggle(ctx, 'showArchived', ctx.t('Show archived tasks', 'Показывать архивные карточки'), filter.showArchived)}
+    ${mode === 'columns' && hasCards ? `<div class="hv-board-navigation"><button type="button" data-hv-board-step="-1" aria-controls="hv-board" aria-label="${ctx.esc(ctx.t('Scroll left', 'Прокрутить влево'))}" title="${ctx.esc(ctx.t('Scroll left', 'Прокрутить влево'))}">←</button><button type="button" data-hv-board-step="1" aria-controls="hv-board" aria-label="${ctx.esc(ctx.t('Scroll right', 'Прокрутить вправо'))}" title="${ctx.esc(ctx.t('Scroll right', 'Прокрутить вправо'))}">→</button></div>` : ''}
+    </div>` + (hasCards ? cardList : emptyList), shown.length !== loaded
+    ? [countLabel, `${ctx.t('Shown', 'Показано')} ${num(ctx, shown.length)}`].filter(Boolean).join(' · ')
+    : countLabel)}</div>`;
 }
 
 function sum(rows, key) {
@@ -895,7 +1031,11 @@ function gpuHistory(ctx, history, gpus, filter) {
   const samples = history.gpus && typeof history.gpus === 'object' ? history.gpus : {};
   const ids = [...new Set([...gpus.map((gpu) => String(gpu.id)), ...Object.keys(samples)])];
   if (!ids.length) return empty(ctx, ctx.t('No GPU devices', 'Нет данных об устройствах GPU'), ctx.t('GPU histories appear once the sampler has readings.', 'История появится, когда сборщик получит показания GPU.'));
-  const deviceRows = ids.map((id, index) => [id, `GPU ${id}`, gpuTones[index % gpuTones.length]]);
+  const devices = new Map(gpus.map(gpu => [String(gpu.id), gpu]));
+  const deviceRows = ids.map((id, index) => {
+    const host = devices.get(id)?.host;
+    return [id, `GPU ${id}${host ? ` · ${host}` : ''}`, gpuTones[index % gpuTones.length]];
+  });
   const hidden = list(filter.hiddenGpu);
   const shown = deviceRows.filter(([id]) => !hidden.includes(id));
   const choices = deviceRows.map(([id, title, tone]) => `<span class="hv-gpu-toggle hv-tone-${tone}">${toggle(ctx, 'hiddenGpu', title, !hidden.includes(id), id)}</span>`).join('');
@@ -925,12 +1065,14 @@ function gpuHistory(ctx, history, gpus, filter) {
 function gpuCard(ctx, gpu, position) {
   const percent = valueOf(gpu.memoryUsed) !== null && valueOf(gpu.memoryTotal) > 0 ? gpu.memoryUsed / gpu.memoryTotal * 100 : null;
   const memory = `${num(ctx, gpu.memoryUsed)} / ${num(ctx, gpu.memoryTotal, 'MiB')}`;
-  return `<article class="hv-gpu"><header><span class="hv-gpu-icon" aria-hidden="true">${ctx.icon?.('chip', 18) || '▧'}</span><div><h3>${display(ctx, gpu.name || gpu.id)}</h3><small>GPU ${display(ctx, gpu.id)} · ${ctx.esc(memory)}</small></div><button class="hv-row-action" type="button" data-hv-inspect="gpus:${position}" aria-label="${ctx.esc(ctx.t('Inspect GPU', 'Открыть данные GPU'))}">↗</button></header><div class="hv-gpu-metrics">${gpuMetric(ctx, ctx.t('Utilization', 'Загрузка'), gpu.utilization, '%', gpu.utilization, 'accent')}${gpuMetric(ctx, ctx.t('VRAM usage', 'Использование VRAM'), percent, '%', percent, 'violet')}${gpuMetric(ctx, ctx.t('Temperature', 'Температура'), gpu.temperature, '°C', null, 'amber')}${gpuMetric(ctx, ctx.t('Power', 'Мощность'), gpu.power, ctx.t('W', 'Вт'), null, 'green')}</div></article>`;
+  return `<article class="hv-gpu"><header><span class="hv-gpu-icon" aria-hidden="true">${ctx.icon?.('chip', 18) || '▧'}</span><div><h3>${display(ctx, gpu.name || gpu.id)}</h3><small>GPU ${display(ctx, gpu.id)} · ${ctx.esc(memory)}</small>
+    ${gpu.host ? `<small class="hv-gpu-host">${ctx.esc(ctx.t('Host', 'Хост'))} · ${display(ctx, gpu.host)}</small>` : ''}</div><button class="hv-row-action" type="button" data-hv-inspect="gpus:${position}" aria-label="${ctx.esc(ctx.t('Inspect GPU', 'Открыть данные GPU'))}">↗</button></header><div class="hv-gpu-metrics">${gpuMetric(ctx, ctx.t('Utilization', 'Загрузка'), gpu.utilization, '%', gpu.utilization, 'accent')}${gpuMetric(ctx, ctx.t('VRAM usage', 'Использование VRAM'), percent, '%', percent, 'violet')}${gpuMetric(ctx, ctx.t('Temperature', 'Температура'), gpu.temperature, '°C', null, 'amber')}${gpuMetric(ctx, ctx.t('Power', 'Мощность'), gpu.power, ctx.t('W', 'Вт'), null, 'green')}</div></article>`;
 }
 
 function gpuDetails(ctx, gpu) {
   return `${fields(ctx, [
     [ctx.t('GPU identifier', 'Идентификатор GPU'), gpu.id],
+    [ctx.t('Host', 'Хост'), gpu.host],
     [ctx.t('Utilization', 'Загрузка'), num(ctx, gpu.utilization, '%', 1)],
     [ctx.t('Used VRAM', 'Занято VRAM'), num(ctx, gpu.memoryUsed, 'MiB', 1)],
     [ctx.t('Total VRAM', 'Всего VRAM'), num(ctx, gpu.memoryTotal, 'MiB', 1)],
@@ -1046,6 +1188,171 @@ export function renderView(view, ctx) {
 }
 
 let inspectorSequence = 0;
+let releaseInspector;
+
+export function invalidateInspector() {
+  inspectorSequence += 1;
+  releaseInspector?.();
+  releaseInspector = null;
+}
+
+function taskHistorySignal(data, ref) {
+  const task = list(data.tasks).find(row => taskReference(row.board, row.id)?.key === ref.key);
+  const events = [...list(data.events), ...list(data.communications)].filter(item => eventTaskReference(item)?.key === ref.key);
+  return JSON.stringify([task?.status, task?.assignee, data.taskPreviews?.[ref.key]?.entries,
+    events.map(item => [item.id, item.active, item.at, item.kind])]);
+}
+
+function mergeTimeline(first, second) {
+  const rows = new Map();
+  for (const item of [...first, ...second]) {
+    rows.set(JSON.stringify([item.at, item.kind, item.source, item.ref, item.text]), item);
+  }
+  return [...rows.values()];
+}
+
+export function openTask(ctx, board, id, task) {
+  const ref = taskReference(board || task?.board, id || task?.id);
+  if (!ref) return;
+  invalidateInspector();
+  const sequence = inspectorSequence;
+  const initial = task || list(ctx.data.tasks).find(row => taskReference(row.board, row.id)?.key === ref.key);
+  let record = {...initial, id: ref.key, board: ref.board};
+  const preview = ctx.data.taskPreviews?.[ref.key];
+  const previewPayload = Array.isArray(preview?.entries) ? preview : null;
+  const history = {mode: 'all', limit: TASK_HISTORY_PAGE, loading: false, failed: false, incomplete: false,
+    payload: previewPayload, preview: Boolean(previewPayload), cursor: null, hasOlder: false};
+  let signal = taskHistorySignal(ctx.data, ref);
+  let refreshPending = false;
+  let retryRefresh = false;
+  const title = () => record.title || ref.id;
+  const dialog = ctx.detail(title(), `<div class="hv-task-heading">${taskHeading(ctx, record)}</div>
+    <section class="hv-task-history hv-detail-section" aria-label="${ctx.esc(ctx.t('Task timeline', 'История задачи'))}"></section>
+    <details class="hv-task-details hv-detail-section"><summary>${ctx.esc(ctx.t('Task details', 'Подробности задачи'))}</summary><div></div></details>`);
+  const timeline = dialog?.querySelector('.hv-task-history');
+  const details = dialog?.querySelector('.hv-task-details > div');
+  if (!timeline || !details) return;
+  dialog.scrollTop = 0;
+
+  const isCurrent = () => sequence === inspectorSequence && dialog.open && dialog.contains(timeline);
+  const drawHeading = () => {
+    const heading = dialog.querySelector('#hcc-inspector-title');
+    if (heading) heading.textContent = title();
+    dialog.querySelector('.hv-task-heading').innerHTML = taskHeading(ctx, record);
+  };
+  const drawTimeline = () => {
+    const scroll = dialog.scrollTop;
+    const current = timeline.contains(ctx.root.activeElement) ? ctx.root.activeElement : null;
+    timeline.innerHTML = taskTimeline(ctx, history, record);
+    for (const control of timeline.querySelectorAll('[data-hv-task-scope]')) {
+      control.onclick = () => {
+        history.mode = control.dataset.hvTaskScope;
+        history.limit = TASK_HISTORY_PAGE;
+        drawTimeline();
+      };
+    }
+    const retry = timeline.querySelector('[data-hv-task-retry]');
+    if (retry) retry.onclick = () => loadHistory(retryRefresh);
+    const more = timeline.querySelector('[data-hv-task-more]');
+    if (more) more.onclick = () => {
+      const count = history.payload.entries.filter(item => history.mode === 'all' || (item.active === true) === (history.mode === 'active')).length;
+      history.limit += TASK_HISTORY_PAGE;
+      if (count < history.limit && history.cursor) void loadHistory();
+      else drawTimeline();
+    };
+    if (current) {
+      const scope = timeline.querySelector(`[data-hv-task-scope="${history.mode}"]`);
+      (current.hasAttribute('data-hv-task-more') && !more?.disabled ? more || scope : scope)?.focus({preventScroll: true});
+    }
+    dialog.scrollTop = scroll;
+  };
+  async function loadHistory(refresh = false) {
+    if (history.loading) return;
+    if (!ref.board || typeof ctx.taskHistory !== 'function') {
+      history.failed = true;
+      drawTimeline();
+      return;
+    }
+    const cursor = refresh ? null : history.cursor;
+    history.loading = true;
+    history.failed = false;
+    drawTimeline();
+    try {
+      const payload = await ctx.taskHistory(ref.board, ref.id, cursor);
+      if (!isCurrent()) return;
+      if (!Array.isArray(payload?.entries)) throw new Error('Invalid timeline');
+      const entries = payload.entries.filter(item => item && typeof item === 'object');
+      const next = typeof payload.next_cursor === 'string' && payload.next_cursor !== cursor ? payload.next_cursor : null;
+      const keepOlder = refresh && history.hasOlder;
+      if (!keepOlder) history.cursor = next;
+      if (cursor) history.hasOlder = true;
+      history.incomplete ||= list(payload.source_limits).length > 0 || (payload.truncated === true && !next);
+      const prior = list(history.payload?.entries);
+      // Refresh only the newest window. Keep previously loaded rows beyond that window
+      // and the cursor that can continue from their oldest entry.
+      const before = entries.reduce((minimum, item) => Math.min(minimum, timestamp(item.at) || 0), Infinity);
+      const retained = cursor ? prior : keepOlder ? prior.filter(item => timestamp(item.at) <= before) : [];
+      history.payload = {...payload, entries: mergeTimeline(retained, entries)};
+      history.preview = false;
+      if (!cursor) {
+        record = {...record, title: record.title || payload.title, status: payload.status || record.status, assignee: payload.assignee ?? record.assignee};
+        drawHeading();
+      }
+    } catch {
+      history.failed = true;
+      retryRefresh = refresh;
+    } finally {
+      history.loading = false;
+      if (isCurrent()) {
+        drawTimeline();
+        if (refreshPending) {
+          refreshPending = false;
+          void loadHistory(true);
+        }
+      }
+    }
+  }
+  const drawDetails = (notice = '') => {
+    details.innerHTML = notice + taskDetails(ctx, record);
+    bindInspector(details, ctx);
+    details.querySelector('[data-hv-task-detail-retry]')?.addEventListener('click', loadDetails);
+  };
+  async function loadDetails() {
+    if (typeof ctx.taskDetail !== 'function') {
+      drawDetails();
+      return;
+    }
+    drawDetails(`<p class="hv-detail-loading" role="status">${ctx.esc(ctx.t('Loading Kanban details…', 'Загружаются подробности Kanban…'))}</p>`);
+    try {
+      const value = await ctx.taskDetail(ctx.demo ? ref.id : ref.key);
+      if (!isCurrent()) return;
+      if (!value || typeof value !== 'object') throw new Error('Invalid task');
+      record = {...record, ...value};
+      drawHeading();
+      drawDetails();
+      if (ctx.demo || history.failed) drawTimeline();
+    } catch {
+      if (!isCurrent()) return;
+      drawDetails(`<div class="hv-detail-loading"><p role="status">${ctx.esc(ctx.t('Kanban details are unavailable.', 'Подробности Kanban недоступны.'))}</p>
+        <button type="button" class="hv-inline-action" data-hv-task-detail-retry>${ctx.esc(ctx.t('Retry details', 'Повторить загрузку подробностей'))}</button></div>`);
+    }
+  }
+  const refreshOnSnapshot = ({detail: data}) => {
+    if (!data || !isCurrent()) return;
+    const next = taskHistorySignal(data, ref);
+    if (next === signal) return;
+    signal = next;
+    if (history.loading) refreshPending = true;
+    else void loadHistory(true);
+  };
+  if (!ctx.demo && ref.board) {
+    ctx.root.addEventListener?.('hcc:snapshot', refreshOnSnapshot);
+    releaseInspector = () => ctx.root.removeEventListener?.('hcc:snapshot', refreshOnSnapshot);
+  }
+  void loadHistory();
+  void loadDetails();
+  dialog.querySelector('[data-inspector-close]')?.focus({preventScroll: true});
+}
 
 function bindInspector(scope, ctx) {
   for (const button of scope.querySelectorAll('[data-hv-inspect]')) {
@@ -1056,42 +1363,26 @@ function bindInspector(scope, ctx) {
     if (!row) continue;
     const identity = row.id ?? [row.session, row.agent, row.model, row.task, row.at].filter((value) => value != null).join('/');
     if (!button.id && scope.matches('.hcc-content')) button.id = `hv-inspect-${key}-${identity || position}`;
-    button.addEventListener('click', () => openInspector(ctx, key, row));
+    button.addEventListener('click', () => {
+      if (key === 'tasks') openTask(ctx, row.board, row.id, row);
+      else openInspector(ctx, key, row);
+    });
   }
   for (const button of scope.querySelectorAll('[data-hv-task]')) {
     const id = button.dataset.hvTask;
-    const row = list(ctx.data.tasks).find((task) => task.id === id) || {id};
-    button.addEventListener('click', () => openInspector(ctx, 'tasks', row));
+    button.addEventListener('click', () => openTask(ctx, undefined, id));
   }
 }
 
 function openInspector(ctx, key, row) {
-  const sequence = ++inspectorSequence;
+  invalidateInspector();
   const [title, contents] = inspectors[key];
-  const name = title(ctx, row);
-  const draw = (record, trailing = '') => {
-    const dialog = ctx.detail(title(ctx, record), contents(ctx, record) + trailing);
-    if (dialog) {
-      bindInspector(dialog, ctx);
-      if (!dialog.contains(ctx.root.activeElement)) dialog.querySelector('[data-inspector-close]')?.focus({preventScroll: true});
-    }
-    return dialog;
-  };
-  if (key !== 'tasks' || typeof ctx.taskDetail !== 'function' || !row.id) {
-    const dialog = draw(row);
-    if (dialog) dialog.scrollTop = 0;
-    return;
+  const dialog = ctx.detail(title(ctx, row), contents(ctx, row));
+  if (dialog) {
+    dialog.scrollTop = 0;
+    bindInspector(dialog, ctx);
+    if (!dialog.contains(ctx.root.activeElement)) dialog.querySelector('[data-inspector-close]')?.focus({preventScroll: true});
   }
-  const dialog = draw(row, `<p class="hv-detail-loading" role="status">${ctx.esc(ctx.t('Loading Kanban details…', 'Загружаются подробности Kanban…'))}</p>`);
-  if (dialog) dialog.scrollTop = 0;
-  Promise.resolve().then(() => ctx.taskDetail(row.id)).then((value) => {
-    if (!value || typeof value !== 'object') throw new Error(name);
-    if (sequence === inspectorSequence && dialog?.open) draw({...row, ...value});
-  }).catch(() => {
-    if (sequence !== inspectorSequence || !dialog?.open) return;
-    draw(row, `<div class="hv-detail-loading"><p role="status">${ctx.esc(ctx.t('Kanban details are unavailable.', 'Подробности Kanban недоступны.'))}</p>
-      <button type="button" class="hv-inline-action" data-hv-task="${ctx.esc(row.id)}">${ctx.esc(ctx.t('Retry', 'Повторить'))}</button></div>`);
-  });
 }
 
 export function bindView(view, ctx) {
@@ -1123,6 +1414,7 @@ export function bindView(view, ctx) {
       control.addEventListener('change', () => {
         filter[key] = control.value;
         filter.teamLimit = 50;
+        if (key === 'board') filter.boardScroll = 0;
         ctx.update();
       });
     }
@@ -1133,7 +1425,7 @@ export function bindView(view, ctx) {
       if (button.getAttribute('aria-pressed') === 'true') return;
       filter[key] = value;
       if (key === 'teamScope') Object.assign(filter, {status: '', kind: '', teamLimit: 50});
-      if (key === 'channel') Object.assign(filter, {kind: '', agent: '', session: ''});
+      if (key === 'channel') Object.assign(filter, {kind: '', agent: '', session: '', board: ''});
       ctx.update();
     });
   }
@@ -1149,6 +1441,15 @@ export function bindView(view, ctx) {
         filter[key] = control.checked;
       }
       ctx.update();
+    });
+  }
+  for (const button of scope.querySelectorAll('[data-hv-board]')) {
+    button.addEventListener('click', () => {
+      filter.board = filter.board === button.dataset.hvBoard ? '' : button.dataset.hvBoard;
+      filter.boardScroll = 0;
+      ctx.update();
+      const current = [...ctx.root.querySelectorAll('[data-hv-board]')].find(item => item.dataset.hvBoard === button.dataset.hvBoard);
+      current?.focus({preventScroll: true});
     });
   }
   scope.querySelector('[data-hv-more]')?.addEventListener('click', () => {
@@ -1177,7 +1478,25 @@ export function bindView(view, ctx) {
   }
   const board = scope.querySelector('#hv-board');
   if (board) {
+    const arrows = [...scope.querySelectorAll('[data-hv-board-step]')];
+    const updateArrows = () => {
+      const end = board.scrollWidth - board.clientWidth;
+      for (const arrow of arrows) arrow.setAttribute('aria-disabled', String(arrow.dataset.hvBoardStep === '1' ? board.scrollLeft >= end - 1 : board.scrollLeft <= 1));
+    };
+    for (const arrow of arrows) {
+      arrow.addEventListener('click', () => {
+        if (arrow.getAttribute('aria-disabled') === 'true') return;
+        board.scrollBy({left: Number(arrow.dataset.hvBoardStep) * board.clientWidth * 0.75});
+      });
+    }
     board.scrollLeft = filter.boardScroll || 0;
-    return () => { filter.boardScroll = board.scrollLeft; };
+    board.addEventListener('scroll', updateArrows, {passive: true});
+    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(updateArrows) : null;
+    resize?.observe(board);
+    updateArrows();
+    return () => {
+      resize?.disconnect();
+      if ((filter.board || '') === board.dataset.board) filter.boardScroll = board.scrollLeft;
+    };
   }
 }

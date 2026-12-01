@@ -1,14 +1,10 @@
 import { avatar, esc, icon, relTime, safeHref, statusChip } from './ui.js';
 import { bindGraph, renderGraph } from './graph.js';
-import { bindView, renderView } from './views.js';
+import { bindView, invalidateInspector, openTask, renderView } from './views.js';
 import { emptyData, isAccessDenied, readHistory, readLive, readTaskDetail, readTaskHistory, sidecarError, webuiReturnHref } from './live.js';
 
-// The team page is the live graph on top of the monitor roster, so one tab answers "who
-// reports to whom, and who is working right now". The graph keeps its own filter bag
-// (`graph`) because the roster's `kind` filter reads a different vocabulary: sharing one
-// bag would make the two panels overwrite each other.
 const pages = {
-  team: ['Team', 'Команда', 'Live agent graph, activity and handoffs', 'Живой граф агентов, активности и передач'],
+  team: ['IT department', 'ИТ-департамент', '', ''],
   communications: ['Communications', 'Коммуникации', 'Messages between employees, delegations and tool events', 'Переписка сотрудников, делегирование и вызовы инструментов'],
   missions: ['Mission Control', 'Управление задачами', 'Project boards from Hermes Kanban', 'Доски проектов из Hermes Kanban'],
   usage: ['Usage Analytics', 'Аналитика', 'Tokens, latency and request activity', 'Токены, задержки и активность запросов'],
@@ -34,7 +30,7 @@ const STALE_WINDOW = 45000;
 const RETRY_DELAY = 2000;
 const state = {
   view: 'team', theme: readPref('theme') === 'light' ? 'light' : 'dark',
-  lang: readPref('lang') === 'ru' ? 'ru' : 'en',
+  lang: readPref('lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en'),
   demo: demoAllowed, data: emptyData(), filters: {}, histories: new Map(),
   updated: null, failure: null, expiry: null, polling: false, pending: false, cleanup: null, closed: false, epoch: 0,
 };
@@ -48,9 +44,14 @@ const fmt = (value, options) => typeof value === 'number' && Number.isFinite(val
 function detail(title, html) {
   if (!inspector.open) returnFocus = document.activeElement;
   inspector.innerHTML = `<div class="hcc-dialog-head"><h2 id="hcc-inspector-title">${esc(title)}</h2><button type="button" class="hcc-icon" data-inspector-close aria-label="${t('Close', 'Закрыть')}">${icon('close')}</button></div><div class="hcc-dialog-body">${html}</div>`;
-  inspector.querySelector('[data-inspector-close]').onclick = () => inspector.close();
+  inspector.querySelector('[data-inspector-close]').onclick = closeInspector;
   if (!inspector.open) inspector.showModal();
   return inspector;
+}
+
+function closeInspector() {
+  invalidateInspector();
+  if (inspector.open) inspector.close();
 }
 
 function currentRange() {
@@ -108,13 +109,14 @@ const ctx = {
     if (epoch !== state.epoch || !state.data.access) throw new Error('Task detail unavailable');
     return result;
   },
-  async taskHistory(board, id) {
+  openTask: (board, id, task) => openTask(ctx, board, id, task),
+  async taskHistory(board, id, cursor) {
     if (state.demo) return {entries: []};
     if (!state.data.access || state.failure) throw new Error('Task history unavailable');
     const epoch = state.epoch;
     let result;
     try {
-      result = await readTaskHistory(board, id);
+      result = await readTaskHistory(board, id, cursor);
     } catch (error) {
       handleAccessDenial(error, epoch);
       throw error;
@@ -132,6 +134,7 @@ const ctx = {
 
 function navigate(view) {
   if (!Object.hasOwn(pages, view)) return;
+  closeInspector();
   state.view = view;
   renderHeader();
   renderContent();
@@ -200,7 +203,7 @@ function renderShell() {
     await poll(true);
   };
   const exit = shell.querySelector('#hcc-exit');
-  if (exit) exit.onclick = () => parent.postMessage({ type: 'hcc:close' }, new URL(document.baseURI).origin);
+  if (embedded && exit) exit.onclick = () => parent.postMessage({ type: 'hcc:close' }, new URL(document.baseURI).origin);
   renderHeader();
   renderContent();
 }
@@ -226,7 +229,7 @@ function renderHeader(preserveNavigation = false) {
   mode.innerHTML = `<i></i>${state.demo ? 'DEMO' : 'LIVE'}${icon('chevron', 13)}`;
   mode.title = state.demo ? t('Switch to live sources', 'Переключиться на рабочие источники') : t('Switch to demo data', 'Переключиться на демоданные');
   const names = pages[state.view];
-  shell.querySelector('#hcc-pagehead').innerHTML = `<div><h1>${t(names[0], names[1])}</h1><p>${t(names[2], names[3])}</p></div>
+  shell.querySelector('#hcc-pagehead').innerHTML = `<div><h1>${t(names[0], names[1])}</h1>${names[2] ? `<p>${t(names[2], names[3])}</p>` : ''}</div>
     <div class="hcc-sync${state.failure ? ' is-interrupted' : ''}"><span class="hcc-sync-dot ${stale ? 'is-stale' : available ? 'is-ready' : ''}"></span><div><strong>${syncStatus}</strong><small>${syncTime}</small></div></div>`;
   shell.querySelector('#hcc-nav-foot').innerHTML = `<button class="hcc-source-link" type="button" data-sources aria-label="${t('Data sources', 'Источники данных')}">${icon('terminal', 16)}<span>${t('Data sources', 'Источники данных')}</span>${icon('chevron', 13)}</button>`;
   shell.querySelector('[data-sources]').onclick = () => detail(t('Data sources', 'Источники данных'), sources.length
@@ -251,7 +254,10 @@ function renderContent(preserveScroll = false) {
   const chromeFocus = content.contains(document.activeElement) ? document.activeElement.id : '';
   content.dataset.page = state.view;
   if (state.view === 'team') {
-    content.innerHTML = `${renderGraph(ctx)}${renderView('team', ctx)}`;
+    const rosterOpen = Boolean(ctx.filters('team').rosterOpen);
+    content.innerHTML = `${renderGraph(ctx)}<details class="hcc-roster" ${rosterOpen ? 'open' : ''}><summary>${t('Executor directory and run records', 'Справочник исполнителей и запуски')}</summary>${renderView('team', ctx)}</details>`;
+    const roster = content.querySelector('.hcc-roster');
+    roster.ontoggle = () => { ctx.filters('team').rosterOpen = roster.open; };
     const leaveGraph = bindGraph(ctx);
     const leaveRoster = bindView('team', ctx);
     state.cleanup = () => { leaveGraph?.(); leaveRoster?.(); };
@@ -273,7 +279,7 @@ function discardCachedLive() {
   state.histories.clear();
   state.pending = false;
   returnFocus = null;
-  if (inspector.open) inspector.close();
+  closeInspector();
   inspector.replaceChildren();
   renderHeader();
   renderContent(true);
@@ -316,6 +322,7 @@ async function poll(force = false) {
     state.failure = null;
     state.data = next;
     state.updated = Date.now();
+    if (inspector.open) document.dispatchEvent(new CustomEvent('hcc:snapshot', {detail: next}));
   } else {
     const firstFailure = !state.failure;
     state.failure = next;
@@ -343,8 +350,16 @@ async function poll(force = false) {
   renderContent(true);
 }
 
+inspector.addEventListener('cancel', invalidateInspector);
+inspector.addEventListener('click', event => {
+  if (event.target !== inspector) return;
+  const box = inspector.getBoundingClientRect();
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeInspector();
+});
 inspector.addEventListener('close', () => {
-  returnFocus?.focus();
+  if (inspector.open) return;
+  invalidateInspector();
+  returnFocus?.focus({preventScroll: true});
   returnFocus = null;
   if (state.pending) {
     state.pending = false;

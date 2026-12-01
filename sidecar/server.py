@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from activity import ActivityTracker, collect_activity
-from comms import collect_comms
+from comms import collect_comms, team_communications
 from history import BackgroundCollector, HistoryStore, RANGES
 from kanban import collect_kanban, read_kanban_task
 from pi_direct import bridge_ownership, collect_pi_direct
@@ -555,6 +555,7 @@ class Snapshot:
         # The activity pass ran after the team graph was assembled, so the ages the
         # graph reports are recomputed against its evidence now that it exists.
         team.sync_activity(agents, team_data["pi_jobs"], epoch)
+        comms_events = team_communications(comms_events, team_data["pi_jobs"], agents, epoch)
         # A preview of each recently active card's chronology, so opening a card on the
         # graph needs no second collector.  A card the preview does not list is not
         # absent: /task/history answers for any card the board knows.
@@ -715,12 +716,16 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/task/history":
             # ?board=&id= names one card; the id is validated before it reaches a query,
             # and the board is matched against the registry, never opened by name alone.
-            if len(self.path) > 512:
+            if len(self.path) > 2048:
                 return HTTPStatus.BAD_REQUEST, b'{"error":"invalid_card"}'
             try:
-                parsed = parse_qs(query, strict_parsing=True, max_num_fields=2, errors="strict")
+                parsed = parse_qs(query, strict_parsing=True, max_num_fields=3, errors="strict")
                 (board,) = parsed["board"]
                 (ident,) = parsed["id"]
+                (cursor,) = parsed.get("cursor", [None])
+                if set(parsed) - {"board", "id", "cursor"}:
+                    raise ValueError
+                taskhistory.decode_cursor(cursor)
             except (KeyError, ValueError):
                 return HTTPStatus.BAD_REQUEST, b'{"error":"invalid_card"}'
             card = taskhistory.reference(board, ident)
@@ -729,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
             board, _, task_id = card.partition(":")
             result, reason = taskhistory.task_history(
                 self.server.config.hermes_home, self.server.config.bridge_jobs_dir, board, task_id,
-                time.time(), time.monotonic() + HISTORY_TIME_LIMIT)
+                time.time(), time.monotonic() + HISTORY_TIME_LIMIT, cursor=cursor)
             if result is None:
                 return HTTPStatus.NOT_FOUND, json_body({"error": "not_found", "reason": reason})
             body = json_body(result)

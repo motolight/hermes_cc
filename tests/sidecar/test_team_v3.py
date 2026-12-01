@@ -39,7 +39,7 @@ def graph_case():
                            {"author": "atlas", "body": "[bind self]", "ts": iso(NOW - 40)}]}]
     jobs = [{"job_id": "pb-1", "profile": "atlas", "status": "running", "open": True,
              "created_at": iso(NOW - 300), "updated_at": iso(NOW - 10),
-             "board": "dept-x", "task": "t_1", "wake_delivered": True}]
+             "board": "dept-x", "task": "t_1", "wake_delivered": True, "wake_at": iso(NOW - 10)}]
     events = [{"kind": "message_agent", "profile": "pixel", "target": "atlas", "at": iso(NOW - 5)}]
     roster = ["lead", "atlas", "pixel"]
     return tasks, jobs, events, roster
@@ -417,7 +417,8 @@ def test_history_reference_and_entry_guards():
                              active=1, ref="dept-x:t_1#c7")
     assert set(item) == ENTRY_FIELDS and item["active"] is True
     assert item["actor"] == "atlas" and item["ref"] == "dept-x:t_1#c7"
-    assert "\n" not in (item["text"] or "")
+    assert "\n" in (item["text"] or "")
+    assert "sk-secret-here" not in item["text"]
     # A reference or an actor shaped like a secret never reaches the graph.
     hostile = taskhistory.entry(iso(NOW), "comment", actor="sk-secret", source="kanban",
                                 active=False, ref="token=abc")
@@ -430,7 +431,7 @@ def test_task_history_merges_the_board_and_the_bridge(tmp_path):
     payload, reason = taskhistory.task_history(home, bridge, "dept-x", "t_run", NOW, deadline)
     assert reason == "ok"
     assert set(payload) == {"board", "task_id", "task", "title", "status", "assignee",
-                            "entries", "count", "truncated", "stats"}
+                            "entries", "count", "truncated", "stats", "next_cursor", "source_limits"}
     assert (payload["board"], payload["task_id"], payload["task"], payload["status"]) == \
            ("dept-x", "t_run", "dept-x:t_run", "running")
     assert payload["count"] == len(payload["entries"]) > 0
@@ -452,8 +453,8 @@ def test_task_history_merges_the_board_and_the_bridge(tmp_path):
            ("bridge", "pb-1", "add the depth field")
     # One comment is one entry: the bodyless "commented" event does not duplicate the row.
     assert len([entry["ref"] for entry in payload["entries"] if "#c" in (entry["ref"] or "")]) == 2
-    assert payload["stats"] == {"assembled": 8, "noise": 1, "jobs": 1,
-                                "events": 5, "comments": 2}
+    assert payload["stats"] == {"assembled": 8, "noise": 0, "jobs": 1,
+                                "events": 3, "comments": 2}
 
 
 def test_task_history_names_what_is_missing(tmp_path):

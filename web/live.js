@@ -13,7 +13,7 @@ export const emptyData = () => ({
   agents: [], runs: [], issues: [], links: [], events: [], communications: [], tasks: [], usage: [], gpus: [], services: [], metrics: {}, sources: [],
   piAgents: [], piLinks: [], recentPi: null, recentPiDelegation: null,
   employees: [], edges: [], pi_jobs: [], stalls: [], boards: [],
-  snapshotVersion: null, history: null, access: false, retryable: false, at: null,
+  snapshotVersion: null, history: null, taskPreviews: {}, access: false, retryable: false, at: null,
 });
 
 function source(id, label, status, detail, detailRu) {
@@ -42,7 +42,7 @@ export function webuiReturnHref(referrer) {
 
 async function request(path) {
   const response = await fetch(webuiHref(path), {
-    signal: AbortSignal.timeout(6500), cache: 'no-store', credentials: 'same-origin',
+    signal: AbortSignal.timeout(18000), cache: 'no-store', credentials: 'same-origin',
     headers: { Accept: 'application/json' }, redirect: 'manual',
   });
   if (!response.ok) {
@@ -113,10 +113,12 @@ export async function readTaskDetail(id) {
 // select one card, and the response is the chronological entries the graph shows when a
 // node is opened. Both halves are validated because they reach the proxy as a query.
 const boardSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-export async function readTaskHistory(board, id) {
+export async function readTaskHistory(board, id, cursor) {
   if (typeof id !== 'string' || !id || id.length > 160) throw new Error('Invalid task ID');
   if (typeof board !== 'string' || !boardSlug.test(board)) throw new Error('Invalid board');
-  return request(`${extensions}task/history?board=${encodeURIComponent(board)}&id=${encodeURIComponent(id)}`);
+  const query = new URLSearchParams({board, id});
+  if (cursor != null) query.set('cursor', cursor);
+  return request(`${extensions}task/history?${query}`);
 }
 
 export async function readEmployee(name) {
@@ -168,6 +170,9 @@ export async function readLive() {
       }
     }
     if (snapshot.metrics && typeof snapshot.metrics === 'object') live.metrics = snapshot.metrics;
+    if (snapshot.history && typeof snapshot.history === 'object' && !Array.isArray(snapshot.history)) {
+      live.taskPreviews = snapshot.history;
+    }
     live.sources.push(source('hcc', 'Command Center proxy', 'available', 'Snapshot received through the authenticated WebUI proxy.',
       'Данные получены через авторизованный серверный прокси WebUI.'));
   } else if (!live.sources.length) {

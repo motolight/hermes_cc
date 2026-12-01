@@ -578,7 +578,9 @@ check('demo team lists the roster', demoHtml['team.en'] && demoHtml['team.en'].i
 check('demo graph draws its links', demoHtml['graph.en']?.includes('class="hcc-edges">'));
 // One tab, one graph: the navigation must not grow a second page that draws the team.
 check('the team tab is the only route to the graph',
-  !/\n\s*(graph|squad):\s*\[/.test(appSource) && /renderGraph\(ctx\)\}\$\{renderView\('team'/.test(appSource),
+  !/\n\s*(graph|squad):\s*\[/.test(appSource) &&
+    /if \(state\.view === 'team'\)[\s\S]*?renderGraph\(ctx\)[\s\S]*?renderView\('team'/.test(appSource) &&
+    (appSource.match(/renderGraph\(ctx\)/g) || []).length === 1,
   'the unified team page must render the graph and the roster in one route');
 verifyCounters(demoHtml, demoData(), demoData(), 'demo');
 verifyTasks(demoHtml, demoData(), 'demo');

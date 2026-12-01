@@ -132,15 +132,24 @@ button.hv-stat[aria-pressed="true"] { background: color-mix(in srgb, var(--hv-to
 .hv-event-tags { max-width: 205px; }
 .hv-event-arrow, .hv-service-arrow { color: var(--accent); justify-self: end; }
 
-.hv-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(min(var(--hv-column), 85vw), 1fr); align-items: start; gap: 10px; padding: 14px; overflow: auto; overscroll-behavior-x: contain; }
+.hv-board-scroll { min-width: 0; max-width: 100%; }
+.hv-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(min(var(--hv-column), 100%), 1fr); align-items: start; gap: 10px; margin: 0 14px 14px; padding-bottom: 8px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-color: var(--muted) var(--panel); }
 .hv-board-standard { --hv-column: 218px; }
 .hv-board-compact { --hv-column: 165px; }
 .hv-board-wide { --hv-column: 310px; }
 .hv-board-options, .hv-gpu-toggles { display: flex; flex-wrap: wrap; gap: 9px 15px; padding: 13px 14px 0; }
+.hv-board-options { align-items: center; padding-bottom: 13px; }
+.hv-board-options > .hv-toggle { align-self: auto; }
+.hv-board-navigation { display: flex; gap: 5px; margin-inline-start: auto; }
+.hv-board-navigation > button { padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-raised); }
+.hv-board-navigation > button[aria-disabled="true"] { color: var(--muted); opacity: .5; cursor: default; }
+.hv-mission-list { display: grid; gap: 8px; padding: 0 14px 14px; }
+.hv-mission-list > .hv-task { width: 100%; }
 .hv-projects { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px,100%), 1fr)); gap: 12px; padding: 12px 14px; }
-.hv-project { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; align-items: center; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-raised); }
+.hv-project { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: start; gap: 6px 10px; align-items: center; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-raised); }
+.hv-project[aria-pressed="true"], .hv-project:hover { border-color: var(--hv-focus); background: var(--hv-hover); }
 .hv-project strong { font-size: 12px; overflow-wrap: anywhere; }
-.hv-project span { color: var(--muted); font-size: 11px; }
+.hv-project > small, .hv-project > .hv-task-tags { grid-column: 1 / -1; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .hv-project progress { grid-column: 1 / -1; width: 100%; height: .45rem; accent-color: var(--green); }
 .hv-lane { min-width: 0; background: color-mix(in srgb, var(--bg) 55%, var(--panel)); border: 1px solid var(--line); border-radius: 9px; }
 .hv-lane > header { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); padding: 10px 9px; }
@@ -188,6 +197,7 @@ button.hv-stat[aria-pressed="true"] { background: color-mix(in srgb, var(--hv-to
 .hv-gpu > header { display: grid; grid-template-columns: 31px minmax(0, 1fr) 27px; align-items: center; gap: 9px; }
 .hv-gpu h3 { margin: 0 0 3px; font-size: 13px; overflow-wrap: anywhere; }
 .hv-gpu header small { color: var(--muted); font-size: 11px; }
+.hv-gpu header .hv-gpu-host { display: block; margin-top: 3px; overflow-wrap: anywhere; }
 .hv-gpu-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
 .hv-gpu-metric { display: grid; align-content: start; gap: 5px; padding: 8px; min-width: 0; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); }
 .hv-gpu-metric > span:first-child { color: var(--muted); font-size: 10px; }
@@ -217,6 +227,18 @@ button.hv-stat[aria-pressed="true"] { background: color-mix(in srgb, var(--hv-to
 .hv-detail-list time { color: var(--muted); font: 11px var(--mono, monospace); }
 .hv-detail-loading, .hv-detail-loading p { margin: 0; color: var(--muted); font-size: 12px; }
 .hv-detail-loading > button { margin-top: 7px; }
+.hv-task-heading { display: flex; gap: 6px 10px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+.hv-task-history { display: grid; gap: 10px; }
+.hv-task-history > h3 { margin: 0; }
+.hv-task-history > .hv-segment, .hv-task-history > button { justify-self: start; }
+.hv-task-history button:focus-visible, .hv-task-details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hv-task-timeline > li { border-inline-start: 3px solid var(--line); }
+.hv-task-timeline > li.is-active { border-inline-start-color: var(--accent); }
+.hv-task-timeline > li strong { color: var(--text); }
+.hv-task-timeline > li time { margin-inline-start: auto; }
+.hv-timeline-party { color: var(--accent); font-size: 12px; }
+.hv-task-details > summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.hv-task-details > div { display: grid; gap: 10px; margin-top: 10px; }
 .hv-links { display: flex; flex-wrap: wrap; gap: 9px; }
 .hv-link { display: inline; min-width: 0; max-width: 100%; color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .hv-inline-action, .hv-page .hv-inline-action { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--accent); background: var(--panel); text-align: start; font-size: 12px; overflow-wrap: anywhere; min-width: 0; }

@@ -64,7 +64,7 @@ LEGACY_EDGE_TYPES = {"task": "handoff", "message": "dm", "delegate": "pi_job", "
 MIRROR_NODE_KINDS = frozenset({"pi_job", "subagent"})
 EDGE_DETAIL_LIMIT = 200
 # A comment counts as live traffic only inside this window; older ones stay as history.
-MESSAGE_ACTIVE_WINDOW_S = 24 * 3600
+MESSAGE_ACTIVE_WINDOW_S = 45
 MAX_SUBAGENTS_PER_JOB = 10
 MAX_SUBAGENT_NODES = 60
 SUBAGENT_TASK_LIMIT = 240
@@ -82,6 +82,7 @@ KANBAN_REF = re.compile(r"\[kanban:([A-Za-z0-9._-]{1,64})/([A-Za-z0-9._-]{1,96})
 # Pi.  Only the token in the job-id position counts, so prose that merely mentions a
 # job id inside a comment about another job never attributes that job.
 BIND_REF = re.compile(r"^\[bind\s+\S+\s+([A-Za-z0-9][A-Za-z0-9._:-]{7,})(?=\s|\])")
+DELEGATION_BIND = re.compile(r"^\[bind\s+(?:делегирован|delegate(?:d)?)\s+", re.IGNORECASE)
 ROUTED_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,79}\Z")
 PATH_CANDIDATE = re.compile(r"/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+")
 
@@ -281,10 +282,8 @@ def parse_job(name, doc, now):
         run_end = now  # live elapsed time for still-open jobs
     if run_end is not None and run_start is not None and run_end < run_start:
         run_start, run_end = run_end, run_start
-    task_text = doc.get("task")
-    if not isinstance(task_text, str):
-        task_text = doc.get("task_preview")
-    match = KANBAN_REF.search(task_text) if isinstance(task_text, str) else None
+    match = next((found for key in ("task", "task_preview")
+                  if isinstance(doc.get(key), str) and (found := KANBAN_REF.search(doc[key]))), None)
     profile = label(origin.get("profile"))
     if profile is not None and not PROFILE_NAME.fullmatch(profile):
         profile = None
@@ -304,11 +303,13 @@ def parse_job(name, doc, now):
         "pi_thinking": label(doc.get("pi_thinking")),
         "created_at": utc(created),
         "started_at": utc(started),
+        "finished_at": utc(finished),
         "updated_at": utc(updated),
         "durations": {"queue": _span(queued_at, queue_started), "wait": _span(created, queue_started),
                       "run": _span(run_start, run_end)},
         "wake_routed": _routed(wake.get("routed")),
         "wake_delivered": bool(wake.get("delivered")),
+        "wake_at": utc(_epoch(wake.get("at")) or _epoch(delivery.get("at"))),
         "delivery_attempted": bool(delivery.get("attempted")),
         "watchdog": {"state": label(watchdog.get("state")), "since_ts": utc(watchdog_since)},
         "artifacts": extract_artifacts(doc.get("final_result") or doc.get("error") or ""),
@@ -482,7 +483,7 @@ def resolve_job_owners(pi_jobs, tasks, live):
             author = _profile_name(comment.get("author"))
             if author and _SECRET.search(author):
                 author = None
-            if found and author and found.group(1) in silent and found.group(1) not in marker:
+            if found and DELEGATION_BIND.match(body) and author and found.group(1) in silent and found.group(1) not in marker:
                 marker[found.group(1)] = author
     by_job, by_session = {}, {}
     for node in live or ():
@@ -566,7 +567,7 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
         card, task_id = f"card:{ident}", _node_ref(ident)
         status = label(task.get("status")) or "unknown"
         assignee = _profile_name(task.get("assignee"))
-        open_card = status in OPEN_CARD_STATUSES
+        open_card = status in {"running", "in_progress"}
         when = task.get("updatedAt") or task.get("createdAt")
         # The delegation is the transfer of the card itself, and only the person who
         # actually handed it over owns the edge: an assignee who wrote the card for
@@ -589,7 +590,7 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
                 continue
             at = _epoch(comment.get("ts"))
             add(author, target, "message",
-                active=open_card and at is not None and moment - at <= MESSAGE_ACTIVE_WINDOW_S,
+                active=at is not None and 0 <= moment - at <= MESSAGE_ACTIVE_WINDOW_S,
                 at=comment.get("ts"), task_id=task_id, detail=body)
     for job in pi_jobs:
         job_id = job.get("job_id")
@@ -610,8 +611,10 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
                        "routed" if job.get("wake_routed") else
                        "attempted" if job.get("delivery_attempted") else None)
             if arrival:
-                add(node, profile, "wake", active=open_job and arrival == "delivered",
-                    at=job.get("updated_at"), task_id=card, detail=arrival)
+                delivered_at = _epoch(job.get("wake_at"))
+                add(node, profile, "wake", active=arrival == "delivered" and delivered_at is not None
+                    and 0 <= moment - delivered_at <= MESSAGE_ACTIVE_WINDOW_S,
+                    at=job.get("wake_at"), task_id=card, detail=arrival)
     for event in events or ():
         if event.get("kind") != "message_agent":
             continue
@@ -621,7 +624,7 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
             continue
         at = _epoch(event.get("at"))
         add(origin, target, "message",
-            active=at is not None and moment - at <= MESSAGE_ACTIVE_WINDOW_S,
+            active=at is not None and 0 <= moment - at <= MESSAGE_ACTIVE_WINDOW_S,
             at=event.get("at"), task_id=event.get("task"),
             detail=event.get("detail") or event.get("text"))
     edges.sort(key=lambda edge: edge["at"] or "", reverse=True)
@@ -969,14 +972,26 @@ def apply_filters(snapshot, board=None, profile=None):
                                   if event.get("board") == board]
         data["history"] = {key: value for key, value in (snapshot.get("history") or {}).items()
                            if key.startswith(f"{board}:")}
+        data["pi_jobs"] = [job for job in snapshot.get("pi_jobs") or [] if job.get("board") == board]
+        jobs = {job.get("job_id") for job in data["pi_jobs"]}
+        data["agents"] = [dict(node) for node in snapshot.get("agents") or []
+                          if node.get("kind") not in MIRROR_NODE_KINDS or node.get("jobId") in jobs]
+        for node in data["agents"]:
+            current = node.get("current_task")
+            if isinstance(current, dict) and current.get("board") != board:
+                node["current_task"] = None
+                if node.get("kind") == "profile":
+                    node["task"] = None
+        data["edges"] = [edge for edge in snapshot.get("edges") or []
+                         if edge.get("task_id") and edge["task_id"].startswith(f"{board}:")]
     if profile is not None:
-        agents = [node for node in snapshot.get("agents") or [] if node.get("profile") == profile]
+        agents = [node for node in data.get("agents", snapshot.get("agents") or []) if node.get("profile") == profile]
         runs = [node for node in snapshot.get("runs") or [] if node.get("profile") == profile]
         data["agents"] = agents
         data["runs"] = runs
         data["tasks"] = [task for task in data.get("tasks", snapshot.get("tasks") or [])
                          if task.get("assignee") == profile]
-        data["pi_jobs"] = [job for job in snapshot.get("pi_jobs") or [] if job.get("profile") == profile]
+        data["pi_jobs"] = [job for job in data.get("pi_jobs", snapshot.get("pi_jobs") or []) if job.get("profile") == profile]
         data["stalls"] = [entry for entry in snapshot.get("stalls") or [] if entry.get("profile") == profile]
         data["usage"] = [row for row in snapshot.get("usage") or [] if row.get("profile") == profile]
         data["events"] = [event for event in snapshot.get("events") or [] if event.get("profile") == profile]
@@ -1000,12 +1015,16 @@ def apply_filters(snapshot, board=None, profile=None):
             name = endpoint_profile(value)
             return name == profile if name else owner.get(value) == profile
 
-        data["edges"] = [edge for edge in snapshot.get("edges") or []
+        data["edges"] = [edge for edge in data.get("edges", snapshot.get("edges") or [])
                          if belongs(edge.get("from")) or belongs(edge.get("to"))]
         # History is keyed by card, so it narrows with the cards the filter keeps.
         cards = {task.get("id") for task in data.get("tasks", snapshot.get("tasks") or [])}
         data["history"] = {key: value for key, value in
                            (data.get("history") or snapshot.get("history") or {}).items() if key in cards}
+    visible = {node.get("id") for node in data.get("agents", snapshot.get("agents") or [])}
+    cards = {task.get("id") for task in data.get("tasks", snapshot.get("tasks") or [])}
+    data["edges"] = live_edges(data.get("edges", snapshot.get("edges") or []), visible, cards)
+    data["agents"] = settle_parents(data.get("agents", snapshot.get("agents") or []))
     return data
 
 
@@ -1128,8 +1147,8 @@ def employee_detail(config, name, data, processes=None, now=None):
               "status": task.get("status")}
              for task in data.get("tasks") or []
              if task.get("assignee") == name and task.get("status") in OPEN_CARD_STATUSES]
-    current = next((card for card in cards if card["status"] == "running"), cards[0] if cards else None)
     jobs = [job for job in data.get("pi_jobs") or [] if job.get("profile") == name and job.get("open")]
+    current = current_task(name, data.get("tasks") or [], jobs)
     matched = employee_processes(config.hermes_home, name) if processes is None else processes
     worker = choose_worker_process(matched)
     command = command_source = step_started_ts = None
@@ -1162,6 +1181,24 @@ def employee_detail(config, name, data, processes=None, now=None):
                      "task": job.get("task"), "pi_thinking": job.get("pi_thinking"),
                      "activity": job.get("activity")} for job in jobs[:MAX_EMPLOYEE_JOBS]],
     }
+
+
+def current_task(name, tasks, jobs, running=True):
+    """Correlate work using explicit job/card evidence; queued assignments are not current work."""
+    cards = {task.get("id"): task for task in tasks}
+    for job in sorted(jobs, key=lambda item: item.get("started_at") or item.get("created_at") or "", reverse=True):
+        if not job.get("open") or job.get("profile") != name or not job.get("board") or not job.get("task"):
+            continue
+        key = f"{job['board']}:{job['task']}"
+        card = cards.get(key, {})
+        return {"id": key, "board": job["board"], "title": card.get("title"),
+                "status": card.get("status"), "source": "pi_job", "job_id": job.get("job_id")}
+    running = [task for task in tasks if running and task.get("assignee") == name
+               and task.get("status") in {"running", "in_progress"}]
+    if running:
+        card = max(running, key=lambda item: item.get("updatedAt") or "")
+        return {key: card.get(key) for key in ("id", "board", "title", "status")} | {"source": "kanban"}
+    return None
 
 
 def collect_team(config, tasks, agents, runs, usage, events, epoch):
@@ -1249,6 +1286,17 @@ def collect_team(config, tasks, agents, runs, usage, events, epoch):
                            card_stall_s=config.stall_card_s, now=epoch)
     # Hierarchy last: it needs the finished roster, the jobs and the live nodes.
     apply_hierarchy(agents, pi_jobs, [*agents, *runs], epoch)
+    for node in agents:
+        jobs = pi_jobs if node.get("kind") == "profile" else [job for job in pi_jobs
+                if job.get("job_id") == node.get("jobId")]
+        node["current_task"] = current_task(node.get("profile"), tasks, jobs, running=node.get("kind") == "profile")
+        if node.get("kind") == "profile":
+            node.setdefault("task", (node["current_task"] or {}).get("id"))
+        if node.get("kind") == "subagent" and node.get("parent") and len(edges) < MAX_EDGES:
+            edges.append({"from": node["parent"], "to": node["id"], "kind": "delegate", "type": "pi_job",
+                          "active": bool(node.get("active")), "at": node.get("startedAt"),
+                          "task_id": (node.get("current_task") or {}).get("id"), "job_id": node.get("jobId"),
+                          "detail": "subagent session"})
     # An edge is only worth drawing when the reader holds both ends of it: an agent node
     # -- which includes the job and subagent nodes the pass above just appended -- or a
     # card of this snapshot.  Endpoints come from raw sources, so a record the collector

@@ -330,6 +330,26 @@ class ActivityTracker:
         self._received = {}
         self._roster = None
         self._roster_at = 0.0
+        self._states = {}
+
+    def stamp(self, key, activity, epoch):
+        """Keep transition times stable without carrying stale states over missing evidence."""
+        previous = self._states.get(key)
+        state = activity.get("state")
+        identity = (state, activity.get("detail") if state == "executing_command" else None)
+        evidence = activity.get("since_ts")
+        if state == "unknown":
+            since = None
+        elif previous and previous[0] == identity:
+            since = previous[1]
+        else:
+            since = evidence if timestamp(evidence) is not None else utc(epoch)
+        activity["since_ts"] = since
+        self._states[key] = (identity, since)
+        return activity
+
+    def retain(self, keys):
+        self._states = {key: value for key, value in self._states.items() if key in keys}
 
     def growth(self, streams):
         """Attach per-scrape byte growth to socket records (baseline on first scrape).
@@ -480,7 +500,7 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
     by_profile = {}
     for item in jobs:
         name = item["facts"].get("profile") or label(item["record"].get("profile"))
-        if name and item["record"]["activity"]["state"] != "unknown" and item["record"].get("open", True):
+        if name and item["record"].get("open", True):
             by_profile.setdefault(name, []).append(item["record"])
     for node in agents or ():
         if not isinstance(node, dict) or node.get("kind") != "profile":
@@ -493,6 +513,15 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
             streams=streams, endpoint=endpoint, vllm=vllm, jsonl_ages=ages,
             delegated=by_profile.get(name) or [], fallback_ts=(), job=None,
             fresh_s=fresh_s, stall_s=stall_s, now=epoch, own_pi=NO_PI, budget={"total": 0})
+
+    if tracker is not None:
+        keys = set()
+        for record in [*pi_jobs, *(node for node in agents if node.get("kind") == "profile")]:
+            key = record.get("id") or f"pi_job:{record.get('job_id')}"
+            if isinstance(record.get("activity"), dict):
+                tracker.stamp(key, record["activity"], epoch)
+                keys.add(key)
+        tracker.retain(keys)
 
     states, classified, closed = {}, 0, 0
     for item in jobs:

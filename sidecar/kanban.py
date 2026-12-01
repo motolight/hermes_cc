@@ -137,7 +137,7 @@ def _board_counts(db):
     counts = {}
     for row in db.execute("SELECT status, COUNT(*) AS total FROM tasks GROUP BY status"):
         status = row["status"] if row["status"] in TASK_STATUSES else "unknown"
-        total = row["total"] if type(row["total"]) is int and 0 <= row["total"] <= MAX_TASKS * 64 else 0
+        total = row["total"] if type(row["total"]) is int and row["total"] >= 0 else 0
         counts[status] = counts.get(status, 0) + total
     return counts
 

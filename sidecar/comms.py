@@ -245,3 +245,49 @@ def collect_comms(home, bridge_jobs_dir, now_epoch, deadline):
         f"{MAX_WAKE_JOBS} job directories are read; the tape keeps the newest {MAX_COMMS_EVENTS} events.",
     ]
     return events, info
+
+
+def team_communications(events, jobs, nodes, now):
+    """Use the resolved job owners and witnessed subagent sessions for the same tape."""
+    merged = {event["id"]: dict(event) for event in events}
+    by_job = {job["job_id"]: job for job in jobs}
+
+    def add(ident, kind, at, origin, target, job, body, active=False):
+        epoch = timestamp(at)
+        if epoch is None or now - epoch > WINDOW_SECONDS:
+            return
+        card = f"{job['board']}:{job['task']}" if job.get("board") and job.get("task") else None
+        merged[ident] = {"id": ident, "channel": "communication", "kind": kind, "at": utc(epoch),
+            "from": origin, "to": target, "from_id": origin, "to_id": target,
+            "job_id": job["job_id"], "body": comment_body(body), "title": TITLES.get(kind, kind),
+            "thread": card, "task": card, "board": job.get("board"), "profile": job.get("profile"),
+            "source": "pi-bridge" if not ident.startswith("subagent:") else "pi-session",
+            "active": bool(active)}
+
+    for job in jobs:
+        ident, profile = job["job_id"], job.get("profile")
+        origin = f"profile:{profile}" if profile else None
+        target = f"pi_job:{ident}"
+        add(f"delegate:{ident}", "delegation", job.get("created_at"), origin, target, job,
+            f"Pi job {ident} delegated", job.get("open"))
+        if job.get("finished_at"):
+            add(f"result:{ident}", "result", job["finished_at"], target, origin, job,
+                f"Pi job {ident}: {job.get('status') or 'unknown'}")
+        wake = merged.get(f"wake:{ident}")
+        if wake:
+            delivered_at = timestamp(job.get("wake_at"))
+            wake.update(from_id=target, to_id=origin, job_id=ident, profile=profile,
+                        active=bool(job.get("wake_delivered") and delivered_at is not None
+                                    and 0 <= now - delivered_at <= 45),
+                        arrival="delivered" if job.get("wake_delivered") else "routed")
+    for event in merged.values():
+        if event.get("source") == "kanban":
+            at = timestamp(event.get("at"))
+            event["active"] = at is not None and 0 <= now - at <= 45
+    for node in nodes:
+        job = by_job.get(node.get("jobId"))
+        if node.get("kind") == "subagent" and job and node.get("parent"):
+            add(f"{node['id']}:started", "delegation", node.get("startedAt"),
+                node["parent"], node["id"], job, f"Subagent {node.get('name') or node['id']} started",
+                node.get("active"))
+    return sorted(merged.values(), key=lambda event: event.get("at") or "", reverse=True)[:MAX_COMMS_EVENTS]

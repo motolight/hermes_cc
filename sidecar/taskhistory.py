@@ -17,12 +17,14 @@ which the job's own activity already says.
 """
 
 import json
+import base64
+import hashlib
 import re
 import sqlite3
 import time
 from pathlib import Path
 
-from comms import comment_body, comment_kind
+from comms import comment_body, comment_kind, mention
 from kanban import BOARD_SLUG, _at, _detail_json, _detail_text, _task_label, board_registry
 from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs
 from safe_text import display_text
@@ -31,12 +33,12 @@ from telemetry import SECRET_LIKE as _SECRET, label, open_db, timestamp, utc
 
 # Entry text limits, mirroring the card-detail limits the text came from.
 DETAIL_LIMIT = 400
-TEXT_LIMIT = 240
+TEXT_LIMIT = 16 * 1024
 TITLE_LIMIT = 200
 ARTIFACT_LIMIT = 200
 # A comment counts as live traffic for this long after it was written; afterwards the
 # entry stays in the history but is no longer drawn as an active relation.
-MESSAGE_ACTIVE_WINDOW_S = 24 * 3600
+MESSAGE_ACTIVE_WINDOW_S = 45
 TERMINAL_CARD_STATUSES = frozenset({"done", "archived"})
 
 # /task/history: one card, bounded but roomy.
@@ -45,7 +47,7 @@ MAX_EVENTS_PER_CARD = 400
 MAX_COMMENTS_PER_CARD = 200
 # A card's own text rows are read bounded, the way the comment scan reads them: one
 # oversized comment body must not become the price of every refresh's preview.
-ROW_SCAN_CHARS = 1024
+ROW_SCAN_CHARS = 24 * 1024
 TEXT_COLUMNS = frozenset({"payload", "body"})
 # /snapshot: a preview of the recently active cards a board already lists.
 SNAPSHOT_CARDS = 8
@@ -53,7 +55,7 @@ SNAPSHOT_ENTRIES_PER_CARD = 10
 SNAPSHOT_JOB_SCAN = 120
 SNAPSHOT_HISTORY_BYTES = 40 * 1024
 # A preview may only look at the newest job directories, not all 400 of them.
-MAX_HISTORY_JOBS = 120
+MAX_HISTORY_JOBS = 512
 
 # A reference is a card id, a node id or a row id: built only from parts this module
 # already validated, so the pattern below is a guard against a mistake, not a filter.
@@ -103,9 +105,12 @@ def _profile(value):
 
 def entry(at, kind, *, actor=None, target=None, text=None, source, active, ref):
     """One chronological entry, with exactly the fields the contract fixes."""
-    return {"at": at, "kind": kind, "actor": _ref(actor), "target": _ref(target),
-            "text": display_text(text, TEXT_LIMIT, single_line=True) if text else None,
+    result = {"at": at, "kind": kind, "actor": _ref(actor), "target": _ref(target),
+            "text": display_text(text, TEXT_LIMIT, single_line=False) if text else None,
             "source": source, "active": bool(active), "ref": _ref(ref)}
+    if isinstance(text, str) and len(text) > TEXT_LIMIT:
+        result["text_truncated"] = True
+    return result
 
 
 def _clip(value, limit):
@@ -157,14 +162,17 @@ def _entry_from_comment(row, *, card, assignee, card_open, now):
     kind = {"delegation": "delegate", "result": "result", "feedback": "rework",
             "wake": "wake", "message": "comment"}[comment_kind(raw)]
     author = _ref(row.get("author"))
-    text = comment_body(raw)
+    text = _detail_text(raw)
     if kind == "result":
         # A callback's value is the artifact it points at; keep the path, drop the prose.
-        text = _artifact(_names_artifact(raw)) or text
-    return entry(at, kind, actor=author, target=assignee if kind != "result" else None,
+        text = _detail_text(raw)
+    result = entry(at, kind, actor=author, target=mention(raw) or (assignee if assignee != author else None),
                  text=text, source="kanban",
-                 active=card_open and now - epoch <= MESSAGE_ACTIVE_WINDOW_S,
+                 active=0 <= now - epoch <= MESSAGE_ACTIVE_WINDOW_S,
                  ref=f"{card}#c{ident}")
+    if row.get("body_truncated"):
+        result["text_truncated"] = True
+    return result
 
 
 def _entry_from_event(row, *, actor, card_open):
@@ -177,10 +185,14 @@ def _entry_from_event(row, *, actor, card_open):
     if ident is None or at is None or kind is None or kind in NOISE_KINDS or kind in DUPLICATE_KINDS:
         return None
     payload = _detail_json(row.get("payload"))
-    event_actor = _ref(payload.get("author")) or actor
-    return entry(at, EVENT_KINDS.get(kind, "status"), actor=event_actor, target=None,
-                 text=_event_text(row, payload), source="kanban", active=card_open,
+    event_actor = next((_ref(payload.get(key)) for key in ("author", "actor", "profile")
+                        if _ref(payload.get(key))), None)
+    result = entry(at, EVENT_KINDS.get(kind, "status"), actor=event_actor, target=None,
+                 text=_event_text(row, payload), source="kanban", active=False,
                  ref=f"e{ident}")
+    if row.get("payload_truncated"):
+        result["text_truncated"] = True
+    return result
 
 
 def _event_text(row, payload):
@@ -234,10 +246,13 @@ def _job_entries(doc, *, now):
         # Only a wake that actually arrived is a live relation; a hand-off the gateway
         # merely took over, or a delivery that was only attempted, is a past event.  The
         # graph edge of the same job applies the same rule.
+        delivery_at = timestamp(wake.get("at")) or timestamp(delivery.get("at"))
         add(at, "wake", f"wake {arrival}", actor_value=job_id, target=actor,
-            active=open_job and arrival == "delivered")
+            active=arrival == "delivered" and delivery_at is not None and 0 <= now - delivery_at <= MESSAGE_ACTIVE_WINDOW_S)
     if finished is not None and not open_job:
         add(finished, "job", f"job {status}", active=False)
+        if isinstance(doc.get("final_result"), str) and doc["final_result"].strip():
+            add(finished, "result", doc["final_result"], actor_value=job_id, target=actor, active=False)
     elif updated is not None and status in ("cancelled", "canceled"):
         add(updated, "job", "job cancelled", active=False)
     for index, feedback in enumerate(doc.get("feedbacks") if isinstance(doc.get("feedbacks"), list) else []):
@@ -258,7 +273,9 @@ def _task_row(db, board, task_id):
     wanted = [name for name in TASK_FIELDS if name in columns]
     if "id" not in wanted:
         return None
-    row = db.execute(f"SELECT {', '.join(wanted)} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    project = [f"substr({name},1,{ROW_SCAN_CHARS}) AS {name}" if name in {"result", "title"} else name
+               for name in wanted]
+    row = db.execute(f"SELECT {', '.join(project)} FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         return None
     task = {name: row[name] for name in wanted}
@@ -266,7 +283,7 @@ def _task_row(db, board, task_id):
     return task
 
 
-def _rows(db, table, task_id, fields, limit):
+def _rows(db, table, task_id, fields, limit, before=None, ref_prefix=""):
     """Newest rows of one child table, ``(rows, truncated)``, columns schema-checked."""
     columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
     if not {"task_id", "created_at"} <= columns:
@@ -278,9 +295,19 @@ def _rows(db, table, task_id, fields, limit):
     wanted = [name for name in fields if name in columns and name not in {"created_at", "id"}]
     project = [f"substr({name}, 1, {ROW_SCAN_CHARS}) AS {name}" if name in TEXT_COLUMNS else name
                for name in wanted]
+    project += [f"length({name}) > {ROW_SCAN_CHARS} AS {name}_truncated"
+                for name in wanted if name in TEXT_COLUMNS]
+    clause, values = (" AND kind NOT IN ('heartbeat', 'attached', 'commented')"
+                      if table == "task_events" and "kind" in columns else ""), [task_id]
+    if before:
+        at, source_name, ref = before[:3]
+        clause += (f" AND (created_at < ? OR (created_at = ? AND "
+                  f"('kanban' < ? OR ('kanban' = ? AND (? || CAST({ident} AS TEXT)) <= ?))))")
+        values.extend((timestamp(at), timestamp(at), source_name, source_name, ref_prefix, ref))
+    values.append(limit + 1)
     rows = db.execute(f"SELECT {ident} AS id, created_at{', ' + ', '.join(project) if project else ''}"
-                      f" FROM {table} WHERE task_id = ? ORDER BY {ident} DESC LIMIT ?",
-                      (task_id, limit + 1)).fetchall()
+                      f" FROM {table} WHERE task_id = ?{clause} ORDER BY created_at DESC, CAST({ident} AS TEXT) DESC LIMIT ?",
+                      values).fetchall()
     return [dict(row) for row in rows[:limit]], len(rows) > limit
 
 
@@ -290,19 +317,19 @@ def board_databases(home, deadline):
     return {slug: path for slug, path, _archived, _name in entries}
 
 
-def _card_rows(db, board, task_id):
+def _card_rows(db, board, task_id, before=None):
     """One card's rows from an already open board database, or None if it has none."""
     task = _task_row(db, board, task_id)
     if task is None:
         return None
     events, events_limited = _rows(db, "task_events", task_id,
-                                   ("kind", "payload", "run_id"), MAX_EVENTS_PER_CARD)
+                                   ("kind", "payload", "run_id"), MAX_EVENTS_PER_CARD, before, "e")
     comments, comments_limited = _rows(db, "task_comments", task_id,
-                                       ("author", "body"), MAX_COMMENTS_PER_CARD)
+                                       ("author", "body"), MAX_COMMENTS_PER_CARD, before, f"{board}:{task_id}#c")
     return task, events, comments, events_limited or comments_limited
 
 
-def card_detail(home, board, task_id, deadline, path=None):
+def card_detail(home, board, task_id, deadline, path=None, before=None):
     """One card's own rows: ``(task, events, comments, limited)``.
 
     ``task`` is None when the board or the card does not exist, so the caller can
@@ -315,7 +342,7 @@ def card_detail(home, board, task_id, deadline, path=None):
         return None, [], [], False
     try:
         with open_db(path, deadline) as db:
-            found = _card_rows(db, board, task_id)
+            found = _card_rows(db, board, task_id, before)
     except (OSError, ValueError, sqlite3.Error):
         return None, [], [], False
     return found if found is not None else (None, [], [], False)
@@ -373,13 +400,13 @@ def assemble(task, events, comments, documents, *, now, entries=MAX_ENTRIES, wit
         if created and "created" not in from_events:
             rows.append(entry(created, "created", actor=_task_label(task.get("created_by")),
                               target=assignee, text=_clip(task.get("title"), TITLE_LIMIT),
-                              source="kanban", active=card_open, ref="task"))
+                              source="kanban", active=False, ref="task"))
         if started and "claimed" not in from_events:
             rows.append(entry(started, "claimed", actor=assignee, text="work started",
-                              source="kanban", active=card_open, ref="task"))
+                              source="kanban", active=False, ref="task"))
         if finished:
             rows.append(entry(finished, "result", actor=assignee,
-                              text=_artifact(_clip(task.get("result"), DETAIL_LIMIT)) or f"status {status}",
+                              text=_detail_text(task.get("result")) or f"status {status}",
                               source="kanban", active=False, ref="task"))
     rows += [item for row in events
              if (item := _entry_from_event(row, actor=assignee, card_open=card_open))]
@@ -403,24 +430,56 @@ def assemble(task, events, comments, documents, *, now, entries=MAX_ENTRIES, wit
     return kept, stats
 
 
-def task_history(home, jobs_dir, board, task_id, now, deadline):
+def history_key(item):
+    return (item.get("at") or "", item.get("source") or "", item.get("ref") or "",
+            item.get("kind") or "", hashlib.sha256((item.get("text") or "").encode()).hexdigest())
+
+
+def decode_cursor(value):
+    if value is None:
+        return None
+    try:
+        if not isinstance(value, str) or len(value) > 1024:
+            raise ValueError
+        decoded = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+        if not isinstance(decoded, list) or len(decoded) != 5 or not all(isinstance(item, str) for item in decoded):
+            raise ValueError
+        if timestamp(decoded[0]) is None or decoded[1] not in {"kanban", "bridge"}:
+            raise ValueError
+        return tuple(decoded)
+    except (ValueError, UnicodeError, TypeError):
+        raise ValueError("invalid history cursor") from None
+
+
+def task_history(home, jobs_dir, board, task_id, now, deadline, cursor=None):
     """Full history of one card: ``(payload, reason)``.
 
     ``payload`` is None when the board or the card does not exist, and ``reason`` then
     says which of the two is missing, so the endpoint answers like ``/kanban/task``.
     """
-    task, events, comments, limited = card_detail(home, board, task_id, deadline)
+    before = decode_cursor(cursor)
+    task, events, comments, limited = card_detail(home, board, task_id, deadline, before=before)
     if task is None:
         known = {slug for slug, _path, _archived, _name in board_registry(Path(home), deadline)[0]}
         reason = "unknown_board" if board not in known else "unknown_card"
         return None, reason
     documents, jobs_limited = job_documents(jobs_dir, board, task_id, deadline)
-    entries, stats = assemble(task, events, comments, documents, now=now)
+    entries, stats = assemble(task, events, comments, documents, now=now, entries=MAX_EVENTS_PER_CARD + MAX_COMMENTS_PER_CARD + MAX_HISTORY_JOBS * 8)
+    entries = sorted((item for item in entries if before is None or history_key(item) < before), key=history_key)
+    more = limited or len(entries) > 100
+    entries = entries[-100:]
+    while len(entries) > 1 and len(json.dumps(entries, ensure_ascii=False).encode()) > 400 * 1024:
+        entries.pop(0)
+        more = True
+    next_cursor = (base64.urlsafe_b64encode(json.dumps(history_key(entries[0])).encode()).decode().rstrip("=")
+                   if entries and more else None)
     return {"board": board, "task_id": task["id"], "task": reference(board, task["id"]),
             "title": _clip(task.get("title"), TITLE_LIMIT), "status": stats["card_status"],
             "assignee": _task_label(task.get("assignee")),
             "entries": entries, "count": len(entries),
-            "truncated": bool(limited or jobs_limited or stats["truncated"]),
+            "truncated": bool(more or jobs_limited or stats["truncated"] or any(item.get("text_truncated") for item in entries)),
+            "next_cursor": next_cursor,
+            "source_limits": ["Pi job scan exceeded its time or record budget"] if jobs_limited else [],
             "stats": {"assembled": stats["assembled"], "noise": stats["noise"],
                       "jobs": len(documents), "events": len(events), "comments": len(comments)}}, "ok"
 
@@ -480,7 +539,7 @@ def snapshot_history(home, jobs_dir, tasks, now, deadline):
         for ident, (task, events, comments, _limited) in rows:
             if time.monotonic() >= deadline:
                 break
-            documents, _ = job_documents(jobs_dir, board, ident, deadline, limit=SNAPSHOT_JOB_SCAN)
+            documents, jobs_limited = job_documents(jobs_dir, board, ident, deadline, limit=SNAPSHOT_JOB_SCAN)
             entries, stats = assemble(task, events, comments, documents, now=now,
                                       entries=SNAPSHOT_ENTRIES_PER_CARD, with_row=False)
             if not entries:
@@ -491,7 +550,7 @@ def snapshot_history(home, jobs_dir, tasks, now, deadline):
                 "active_count": sum(1 for item in entries if item["active"]),
                 # The preview is a window, not a census: say when the card has more than
                 # the window shows, so a reader asks /task/history instead of concluding.
-                "truncated": bool(stats["truncated"]),
+                "truncated": bool(stats["truncated"] or _limited or jobs_limited),
                 "entries": entries,
             }
     return _fit(history)
