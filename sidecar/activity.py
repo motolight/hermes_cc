@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from team import (CMDLINE_LIMIT, LEAD_PROFILE, OPEN_PI_STATUSES, PROFILE_NAME, _boot_time,
-                  _proc_parent_start, agent_log_age)
+                  _proc_parent_start, agent_log_age, safe_command)
 from telemetry import bounded_read, label, number, source, timestamp, utc
 
 ACTIVITY_STATES = ("generating", "processing_context", "executing_command", "waiting_subagent",
@@ -293,17 +293,17 @@ def classify_node(*, tree, root_pids, children=None, streams=(), endpoint=None, 
                     and JOB_RUNNER not in _cmdline(tree, pid)]
         if commands:
             newest = max(commands, key=lambda pid: (_start_of(tree, pid) or 0.0, pid))
-            return stalled("executing_command", _cmdline(tree, newest) or "child process",
+            return stalled("executing_command", safe_command(_cmdline(tree, newest)) or "child process",
                            utc(_start_of(tree, newest)))
         external = _external_streams(streams, own, endpoint, connect=True)
         if external:
             return stalled("waiting_external", _external_detail(external),
                            utc(_start_of(tree, external[0].get("pid"))))
-        # Rule 9: nothing local is running, so the open request is the best answer.
-        if idle_stream is not None:
-            state = "idle" if number(idle_stream.get("growth")) == 0 else "open"
-            return stalled("generating", f"inference stream {host}:{port} {state}",
-                           utc(_start_of(tree, idle_stream.get("pid"))))
+        # A persistent HTTP socket alone does not prove token generation. Corroborate
+        # it with recent executor progress and an active inference request.
+        if idle_stream is not None and age is not None and age <= fresh_s and number(vllm.get("running")):
+            return stalled("generating", f"inference endpoint {host}:{port}; recent session progress",
+                           progress_iso)
     # vLLM gauges are fleet-wide, so they only decide the slot question for a job
     # that shows no local work of its own.
     if job is not None and number(vllm.get("waiting")) and (age is None or age > fresh_s):
@@ -336,14 +336,16 @@ class ActivityTracker:
         """Keep transition times stable without carrying stale states over missing evidence."""
         previous = self._states.get(key)
         state = activity.get("state")
-        identity = (state, activity.get("detail") if state == "executing_command" else None)
         evidence = activity.get("since_ts")
+        identity = (state, activity.get("detail") if state == "executing_command" else None,
+                    evidence if state == "executing_command" else None)
         if state == "unknown":
             since = None
         elif previous and previous[0] == identity:
             since = previous[1]
         else:
-            since = evidence if timestamp(evidence) is not None else utc(epoch)
+            since = (evidence if state in {"executing_command", "waiting_inference_slot", "suspected_stall"}
+                     and timestamp(evidence) is not None else utc(epoch))
         activity["since_ts"] = since
         self._states[key] = (identity, since)
         return activity

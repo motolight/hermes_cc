@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from activity import ActivityTracker, collect_activity
-from comms import collect_comms, team_communications
+from comms import collect_comms, team_communications, correlate_pi_events
 from history import BackgroundCollector, HistoryStore, RANGES
 from kanban import collect_kanban, read_kanban_task
 from pi_direct import bridge_ownership, collect_pi_direct
@@ -555,6 +555,7 @@ class Snapshot:
         # The activity pass ran after the team graph was assembled, so the ages the
         # graph reports are recomputed against its evidence now that it exists.
         team.sync_activity(agents, team_data["pi_jobs"], epoch)
+        correlate_pi_events(communications, team_data["pi_jobs"])
         comms_events = team_communications(comms_events, team_data["pi_jobs"], agents, epoch)
         # A preview of each recently active card's chronology, so opening a card on the
         # graph needs no second collector.  A card the preview does not list is not
@@ -734,7 +735,8 @@ class Handler(BaseHTTPRequestHandler):
             board, _, task_id = card.partition(":")
             result, reason = taskhistory.task_history(
                 self.server.config.hermes_home, self.server.config.bridge_jobs_dir, board, task_id,
-                time.time(), time.monotonic() + HISTORY_TIME_LIMIT, cursor=cursor)
+                time.time(), time.monotonic() + HISTORY_TIME_LIMIT, cursor=cursor,
+                pi_sessions=self.server.config.pi_sessions)
             if result is None:
                 return HTTPStatus.NOT_FOUND, json_body({"error": "not_found", "reason": reason})
             body = json_body(result)

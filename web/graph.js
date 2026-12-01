@@ -22,7 +22,7 @@ function values(entities, key) {
 // The v2 collector reports delegation as data.edges: card and Pi-job endpoints,
 // with the employee on one side. The topology needs agent endpoints, so every
 // endpoint resolves to a profile identity before the edge is drawn.
-const v2EdgeKinds = {delegate: 'delegation', handoff: 'dependency', dm: 'message', pi_job: 'observed'};
+const v2EdgeKinds = {delegate: 'delegation', handoff: 'dependency', dm: 'message', pi_job: 'delegation'};
 const profileNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const openJobStatuses = new Set(['queued', 'running', 'dispatched', 'dispatching']);
 // v2 states drive the node ring; the legacy status stays the fallback.
@@ -122,26 +122,7 @@ const STAGE = {min: 420, max: 2600, pad: 24};
 // first paint has nothing to measure and assumes a full-width card on a normal window.
 let stageWidth = 900;
 
-// Layered left to right: one band per reporting level — the lead, then the employees, then the
-// Pi jobs an employee delegated, then the subagents under each job — and a band taller than the
-// row budget splits into side-by-side lanes, so a big roster grows wide instead of stretching
-// down the page. The shape of the world is what decides the legible zoom: the stage is a card
-// inside a scrolling document, so a single 38-row column has to be fitted below half scale to
-// stay inside it, and half scale is where a 12px card name stops being readable. Coordinates are
-// node centres, which is what the translate(-50%,-50%) card placement and the SVG both use.
-const treeGeom = {
-  colWidth: 224,   // card 160 wide, plus a gutter an arrow can live in
-  rowGutter: 26,   // clear band between stacked cards, wide enough for an arrow and its dash
-  marginX: 132, marginY: 92, maxDepth: 7,
-  // A band's row budget is searched, not fixed: see layoutTree. These are the ends of the search
-  // and the widest a single band is ever allowed to spread.
-  minRows: 1, maxRows: 40, maxLanes: 4,
-};
-
-// Exported for the oracle: the size a tree reaches is what decides the scale the stage can hold,
-// and a world that grew too tall to read — or too wide for the axis nobody can scroll — is a
-// layout defect long before it shows up on screen. `hierarchy` is the one the model built; the
-// snapshot's own agents are enough when only the shape is being measured.
+// Fixed owner lanes preserve reporting order while spending page height on readability.
 function layoutTree(shown, hierarchy) {
   // Entire owner branches reserve their own space. State updates never move nodes.
   const present = new Set(shown.map(agent => agent.id));
@@ -151,26 +132,26 @@ function layoutTree(shown, hierarchy) {
   const lead = hierarchyRoots(hierarchy).find(id => present.has(id) && isDefaultProfile(byId.get(id)));
   const owners = sort(shown.filter(agent => agent.id !== lead && (agent.parent === lead || !present.has(agent.parent))).map(agent => agent.id));
   const available = typeof window === 'undefined' ? stageWidth : Math.min(stageWidth, window.innerWidth - 48);
-  const columns = Math.min(3, Math.max(1, Math.floor(available / 294)), Math.max(1, owners.length));
+  const columns = Math.min(3, (available >= 720 ? 3 : available >= 500 ? 2 : 1), Math.max(1, owners.length));
   const width = columns * 294 + 36;
   const coords = new Map();
   const folded = new Set(shown.filter(agent => agent.kind !== 'profile').map(agent => agent.id));
-  if (lead) coords.set(lead, {x: width / 2, y: 126});
-  let rowTop = lead ? 312 : 72;
+  if (lead) coords.set(lead, {x: width / 2, y: 110});
+  let rowTop = lead ? 260 : 40;
   const visited = new Set(lead ? [lead] : []);
   const placeBranch = (id, x, top, depth) => {
     if (visited.has(id)) return top;
     visited.add(id);
-    const h = folded.has(id) ? 132 : 188;
+    const h = folded.has(id) ? 132 : 176;
     coords.set(id, {x: x + Math.min(depth,3) * 8, y: top + h / 2});
-    let next = top + h + 40;
+    let next = top + h + 28;
     for (const child of kids(id)) next = placeBranch(child, x, next, depth + 1);
     return next;
   };
   for (let i = 0; i < owners.length; i += columns) {
     let next = rowTop;
     owners.slice(i,i + columns).forEach((id,column) => { next = Math.max(next,placeBranch(id,165 + column * 294,rowTop,0)); });
-    rowTop = next + 48;
+    rowTop = next + 24;
   }
   for (const agent of shown) if (!visited.has(agent.id)) rowTop = placeBranch(agent.id,width / 2,rowTop,0) + 32;
   return {coords,folded,width,height: Math.max(HEIGHT,rowTop + 40)};
@@ -233,7 +214,8 @@ function recentTransfer(edge) {
 
 function activityOf(agent) {
   const activity = agent.activity && typeof agent.activity === 'object' ? agent.activity : null;
-  const state = String(activity?.state ?? agent.state ?? 'unknown').toLowerCase();
+  const measured = activity?.state && activity.state !== 'unknown' ? activity.state : null;
+  const state = String(measured || agent.state || agent.status || 'unknown').toLowerCase();
   const label = activityStates[state];
   const detail = typeof activity?.detail === 'string' ? activity.detail.trim() : '';
   return {
@@ -266,6 +248,8 @@ function humanDuration(seconds, t) {
 const activeTaskStates = ['running', 'in_progress', 'blocked', 'review'];
 
 function taskFor(agent, tasks) {
+  if (agent.kind !== 'profile' && agent.bound_task?.id) return tasks.find(task => task.id === agent.bound_task.id || taskHistoryKey(task) === agent.bound_task.id) || agent.bound_task;
+  if (Object.hasOwn(agent,'current_task') && agent.current_task == null) return null;
   if (agent.current_task?.id) return tasks.find(task => task.id === agent.current_task.id || taskHistoryKey(task) === agent.current_task.id) || agent.current_task;
   if (agent.kind === 'pi_job' && agent.task) {
     const needle = tailOf(agent.task);
@@ -506,16 +490,8 @@ function graphModel(ctx) {
       while (parent && !visited.has(parent)) { visited.add(parent); needed.add(parent); parent = hierarchy.byId.get(parent)?.parent; }
     }
     const tree = ordered.filter(agent => f.showHistory || needed.has(agent.id));
-    // The Pi runtime and its configured roles are not part of the reporting tree, but the
-    // links drawn to them are still part of the picture, so they keep their place.
-    const topology = [];
-    // A delegation can name an endpoint no agent record describes — the person who asked for the
-    // card. The free-form layout has always given that endpoint a node, so the tree does too:
-    // otherwise the same wire draws a line in one layout and nothing in the other, and a
-    // relationship the snapshot still marks as running never reaches the canvas at all.
-    const outsiders = eligible.filter(agent => agent.source === 'edge'
-      && kindOk(agent) && scopedOk(agent));
-    const roster = [...tree.filter(agent => !isTopology(agent)), ...topology, ...outsiders];
+    // Configured roles are infrastructure, not employee or executor evidence.
+    const roster = tree.filter(agent => !isTopology(agent));
     const treeChosen = roster.find(agent => agent.id === f.selected) || roster[0];
     const treeShown = roster.slice();
     if (treeChosen && !treeShown.includes(treeChosen)) treeShown[treeShown.length - 1] = treeChosen;
@@ -884,7 +860,7 @@ function mapSvg(model, coords, ctx, dims = {width: WIDTH, height: HEIGHT}, conne
     const parentBox = boxes?.get(link.from) || cardBox(false);
     const isStaff = model.shown.find(agent => agent.id === link.to)?.kind === 'profile';
     const d = isStaff
-      ? `M ${a.x} ${a.y + parentBox.h / 2} V 260 H ${b.x - childBox.w / 2 - 18} V ${b.y} H ${b.x - childBox.w / 2 - 4}`
+      ? `M ${a.x} ${a.y + parentBox.h / 2} V 220 H ${b.x - childBox.w / 2 - 18} V ${b.y} H ${b.x - childBox.w / 2 - 4}`
       : `M ${a.x} ${a.y + parentBox.h / 2} V ${a.y + parentBox.h / 2 + 16} H ${b.x - childBox.w / 2 - 12} V ${b.y} H ${b.x - childBox.w / 2 - 4}`;
     return `<path class="hier-line" d="${d}"/>`;
   }).join('') : '';
@@ -912,7 +888,7 @@ function mapSvg(model, coords, ctx, dims = {width: WIDTH, height: HEIGHT}, conne
     ${field}
     ${treeMode ? `<g class="hcc-hierarchy">${hierarchyPaths}</g>` : ''}
     <g class="hcc-edge-glow">${paths.filter(edge => edge.live && !['configured', 'historical'].includes(edge.kind)).map(edge => `<path d="${edge.path}"/>`).join('')}</g>
-    <g class="hcc-edges">${paths.map(edge => `<g class="hcc-edge${model.route ? '' : edge.live ? ' is-live' : ' is-past'}" data-graph-link="${edge.kind}"><title>${ctx.esc(edge.label)}</title><path class="hcc-edge-hit" d="${edge.path}"/><path d="${edge.path}" class="kind-${edge.kind}" marker-end="url(#hcc-arrow-${arrowKinds[edge.kind] ? edge.kind : 'observed'})"/></g>`).join('')}</g>
+    <g class="hcc-edges">${paths.map(edge => `<g class="hcc-edge${model.route ? '' : edge.live ? ' is-live' : ' is-past'}" data-graph-link="${edge.kind}" data-graph-from="${ctx.esc(model.edges[paths.indexOf(edge)].from)}" data-graph-to="${ctx.esc(model.edges[paths.indexOf(edge)].to)}"><title>${ctx.esc(edge.label)}</title><path class="hcc-edge-hit" d="${edge.path}"/><path d="${edge.path}" class="kind-${edge.kind}" marker-end="url(#hcc-arrow-${arrowKinds[edge.kind] ? edge.kind : 'observed'})"/></g>`).join('')}</g>
     <g class="hcc-edge-tallies">${tallies.map(tally => `<text x="${tally.x.toFixed(1)}" y="${tally.y.toFixed(1)}" class="tally-${tally.kind}">${ctx.esc(String(tally.count))}</text>`).join('')}</g>
     ${flowing.map((edge, index) => `<circle class="hcc-packet kind-${edge.kind}" r="4" opacity="0" data-flow-edge="${index}"><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.14;.8;1" dur="1.8s" begin="${(index * .27).toFixed(2)}s" repeatCount="2"/><animateMotion path="${edge.path}" dur="${(1.8 + (index % 5) * .26).toFixed(2)}s" begin="${(index * .27).toFixed(2)}s" repeatCount="2"/></circle>`).join('')}
     ${packets.map((event, index) => `<circle class="hcc-packet kind-${linkKind(event.kind)}" r="3.5" opacity="0" data-packet-index="${model.events.indexOf(event)}"><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.12;0.82;1" begin="${index * .19}s" dur="1.9s" fill="remove"/><animateMotion path="${curve(coords.get(event.from), coords.get(event.to), fanOf.get(`${event.from}\u0000${event.to}\u0000${linkKind(event.kind)}`) || 0, pair(event.from, event.to))}" begin="${index * .19}s" dur="1.9s" fill="remove"/></circle>`).join('')}
@@ -1065,6 +1041,7 @@ function selectedPanel(agent, model, ctx) {
 // nothing to a reader. An employee shows the card they are on now; a Pi job stays pinned to
 // the exact card it ran even after that card closed, since that is what the node is for.
 function currentTask(agent, tasks) {
+  if (agent.kind === 'profile' && Object.hasOwn(agent,'current_task') && agent.current_task == null) return undefined;
   const card = taskFor(agent,tasks);
   if (card) return card.board ? `${card.board} · ${card.title || card.id}` : card.title || card.id;
   if (typeof agent.task !== 'string') return undefined;
@@ -1129,7 +1106,7 @@ function graphMessageCards(model, coords, ctx, dims = {width: WIDTH, height: HEI
     const target = coords.get(event.to);
     const x = Math.max(109,Math.min(dims.width - 110,target.x));
     const node = model.shown.find(agent => agent.id === event.to);
-    const y = target.y + (model.hierarchy ? (node?.kind === 'profile' ? 110 : 82) : 90);
+    const y = target.y + (model.hierarchy ? (node?.kind === 'profile' ? 102 : 80) : 90);
     return `<button type="button" class="hcc-map-message" style="left:${x}px;top:${y}px" data-graph-event="${model.events.indexOf(event)}">
       <span>${ctx.icon('communications', 13)} ${ctx.esc(event.title)} <small>${ctx.esc(ctx.rel(event.at))}</small></span>
       <strong>${ctx.esc(event.body)}</strong>
@@ -1162,10 +1139,11 @@ export function renderGraph(ctx) {
   // A line has to stop at the border of the card it is drawn to, and the card that is drawn is
   // not always the box the layout reserved: CSS is wider, and a folded card is shorter.
   const boxes = new Map(model.shown.map((agent, index) =>
-    [agent.id, treeMode ? {w: 246, h: tree.folded.has(agent.id) ? 132 : 188} : cardBox(index === 0, false)]));
+    [agent.id, treeMode ? {w: 246, h: tree.folded.has(agent.id) ? 132 : 176} : cardBox(index === 0, false)]));
   const activePairs = new Set();
   const active = model.agents.filter(agent => isExecutor(agent) || (agent.kind === 'profile' && ['working','waiting_pi','generating','executing_command','processing_context'].includes(agent.state || agent.activity?.state))).length;
   const profiles = ctx.data.agents.filter(agent => agent.kind === 'profile').length;
+  const focusOwners = model.shown.filter(agent => agent.kind === 'profile' && !isDefaultProfile(agent) && (['working','waiting_pi','blocked','stalled'].includes(agent.state) || model.shown.some(child => child.parent === agent.id && isExecutor(child))));
   const names = new Map(model.shown.map(agent => [agent.id, agent.name]));
   const heading = (name, glyph, right = '') => `<header class="hcc-panel-title"><h2>${icon(glyph, 15)}${name}</h2>${right}</header>`;
   const tool = (action, glyph, en, ru) => `<button type="button" class="hcc-icon" data-graph-action="${action}" aria-label="${t(en, ru)}" title="${t(en, ru)}">${icon(glyph, 15)}</button>`;
@@ -1173,11 +1151,11 @@ export function renderGraph(ctx) {
   return `
     ${graphNavigation(ctx, model.routeMode?.mode || 'live', {profiles, executors: ctx.data.agents.filter(isExecutor).length})}
     ${model.route ? '' : `<div class="hcc-graph-tools">
-      <span>${icon('filter', 15)}${t('Scope', 'Фильтры')}</span>
+      ${treeMode ? '' : `<span>${icon('filter',15)}${t('Scope','Фильтры')}</span>`}
       ${model.hierarchy ? `<button type="button" class="hcc-quiet-button" data-graph-history-toggle aria-pressed="${Boolean(f.showHistory)}">${icon('clock',13)}${t('Completed executors','Завершённые исполнители')} · ${ctx.fmt(model.archivedCount || 0)}</button>` : ''}
-      ${filterSelect('project', 'All projects', 'Все проекты', values(model.entities, 'project'), ctx)}
-      ${filterSelect('team', 'All teams', 'Все команды', values(model.entities, 'team'), ctx)}
-      ${filterSelect('session', 'All sessions', 'Все сессии', values(model.entities, 'session'), ctx)}
+      ${values(model.entities,'project').length > 1 ? filterSelect('project','All projects','Все проекты',values(model.entities,'project'),ctx) : ''}
+      ${!treeMode && values(model.entities,'team').length > 1 ? filterSelect('team','All teams','Все команды',values(model.entities,'team'),ctx) : ''}
+      ${!treeMode && values(model.entities,'session').length > 1 ? filterSelect('session','All sessions','Все сессии',values(model.entities,'session'),ctx) : ''}
       <div class="hcc-legend">
         ${treeMode ? `<span class="kind-ownership"><i></i>${t('Reporting line','Подчинение')}</span><span class="kind-message"><i></i>${t('Recent signal <45s','Свежий сигнал <45с')}</span>` : ''}
         ${legend('observed')}
@@ -1189,6 +1167,7 @@ export function renderGraph(ctx) {
         ${model.edges.some(edge => edge.kind === 'configured') ? legend('configured') : ''}
       </div>
     </div>`}
+    ${treeMode && focusOwners.length ? `<div class="hcc-dept-focus"><span>${t('In focus','В фокусе')}</span>${focusOwners.map(agent => `<button type="button" data-graph-focus="${esc(agent.id)}">${avatar(agent,20)}${esc(agent.name)}<small>${esc(t(...activityOf(agent).label))}</small>${icon('arrow',12)}</button>`).join('')}</div>` : ''}
     <div class="hcc-graph-layout" style="--side-width:${Number(graphView?.sideWidth) || 288}px">
       <section class="hcc-panel hcc-graph-card${treeMode ? ' is-department' : ''}${model.route ? ' is-historical' : ''}">
         ${model.route ? heading(t(...(model.routeMode.heading || model.routeMode.label)), 'clock',
@@ -1200,31 +1179,22 @@ export function renderGraph(ctx) {
           ${model.route && model.edges.length ? `<ul class="hcc-route-links" aria-label="${t('Recorded links', 'Связи в записи')}">${model.edges.map(edge => `<li>${esc(names.get(edge.from))} ${t('to', '→')} ${esc(names.get(edge.to))}</li>`).join('')}</ul>` : ''}
           <div class="hcc-world" style="width:${dims.width}px;height:${dims.height}px">
             ${mapSvg(model, coords, ctx, dims, connectors, activePairs, boxes)}
-            ${treeMode ? `<span class="hcc-dept-caption" style="left:36px;top:24px">${t('OBSERVED DEPARTMENT','КАРТА ДЕПАРТАМЕНТА')}</span><span class="hcc-dept-caption" style="left:36px;top:278px">${t('STAFF → PI JOBS → SUBAGENTS','СОТРУДНИКИ → PI-ЗАДАНИЯ → ПОДАГЕНТЫ')}</span>` : ''}
+
             ${model.shown.map((agent, index) => {
               const pos = coords.get(agent.id);
               const task = currentTask(agent, model.tasks);
               const jobs = model.piJobs?.get(agent.id);
-              const waitingPi = agent.state === 'waiting_pi' || Boolean(jobs?.stalled);
-              // A folded card is a job that already finished. It keeps its name and the card it
-              // ran and drops the live extras, so a long run of them stays a readable block.
+              // Executors have a compact fixed box regardless of their activity state.
               const compact = Boolean(tree?.folded?.has(agent.id));
-              const reading = treeMode && !compact ? activityOf(agent) : null;
-              const activityText = reading && (reading.label[0] || reading.duration != null || reading.progressAge != null);
               const description = model.route ? statusLabel(agent.status, t)
                 : agent.kind === 'pi-role' ? t('Configured role', 'Роль из конфигурации')
-                : agent.role || agent.kind || '—';
-              const meta = activityText ? [
-                reading.label[0] ? ctx.t(reading.label[0], reading.label[1]) : '',
-                reading.duration != null ? ctx.t(`for ${humanDuration(reading.duration, t)}`, `уже ${humanDuration(reading.duration, t)}`) : '',
-                reading.progressAge != null ? ctx.t(`idle ${humanDuration(reading.progressAge, t)}`, `простой ${humanDuration(reading.progressAge, t)}`) : '',
-              ].filter(Boolean).join(' · ') : '';
+                : agent.department_role || (isDefaultProfile(agent) ? t('Department lead · default','Руководитель · default') : agent.kind === 'profile' && ['Employee','employee','profile'].includes(agent.role || agent.kind) ? t('Employee','Сотрудник') : agent.kind === 'pi_job' ? t('Pi job','Pi-задание') : agent.kind === 'subagent' ? t('Pi subagent','Подагент Pi') : agent.role || agent.kind || '—');
               const taskObj = taskFor(agent, model.tasks);
               const historyKey = taskHistoryKey(taskObj);
               if (!treeMode) return `<button type="button" class="hcc-node ${index === 0 ? 'is-core' : ''} ${agent.id === model.chosen?.id ? 'is-selected' : ''}" style="left:${pos.x}px;top:${pos.y}px" data-graph-agent="${esc(agent.id)}" aria-pressed="${agent.id === model.chosen?.id}">${avatar(agent, index === 0 ? 72 : 50)}<span class="node-label"><strong>${esc(agent.name)}</strong><small>${esc(description)}</small></span>${task ? `<span class="node-task">${taskChip(task, ctx)}</span>` : ''}</button>`;
               const stateReading = activityOf(agent);
-              return `<article class="hcc-dept-node ${isDefaultProfile(agent) ? 'is-lead' : ''} ${agent.id === model.chosen?.id ? 'is-selected' : ''}${compact ? ' is-executor' : ''}" style="left:${pos.x}px;top:${pos.y}px" data-graph-node-kind="${esc(agent.kind)}" data-state="${esc(stateReading.state)}">
-                <button type="button" class="hcc-dept-person" data-graph-agent="${esc(agent.id)}" aria-pressed="${agent.id === model.chosen?.id}">${avatar(agent,38)}<span class="node-label"><strong title="${esc(agent.name)}">${esc(agent.name)}</strong><small>${esc(description)}</small></span><span class="node-status state-${esc(nodeState(agent))}"></span></button>
+              return `<article class="hcc-dept-node ${isDefaultProfile(agent) ? 'is-lead' : ''} ${agent.id === model.chosen?.id ? 'is-selected' : ''}${compact ? ' is-executor' : ''}" style="left:${pos.x}px;top:${pos.y}px" data-graph-node-id="${esc(agent.id)}" data-graph-node-kind="${esc(agent.kind)}" data-state="${esc(stateReading.state)}">
+                <button type="button" class="hcc-dept-person" data-graph-agent="${esc(agent.id)}" aria-pressed="${agent.id === model.chosen?.id}">${avatar(agent,38)}<span class="node-label"><strong title="${esc(agent.name)}">${esc(isDefaultProfile(agent) ? t('Lead','Руководитель') : agent.name)}</strong><small>${esc(description)}</small></span><span class="node-status state-${esc(nodeState(agent))}"></span></button>
                 <div class="hcc-dept-state"><i></i><span>${esc(t(...stateReading.label))}</span><time title="${t('Time in current state','Время в текущем состоянии')}">${esc(stateReading.duration == null ? '—' : humanDuration(stateReading.duration,t))}</time></div>
                 ${!compact ? `<div class="hcc-dept-progress">${t('Last progress','Продвижение')} <strong>${stateReading.progressAge == null ? t('unknown','неизвестно') : esc(humanDuration(stateReading.progressAge,t)) + t(' ago',' назад')}</strong>${jobs ? `<span title="${t('Open Pi jobs','Открытые Pi-задания')}">Pi · ${ctx.fmt(jobs.open)}</span>` : ''}</div>` : ''}
                 ${historyKey ? `<button type="button" class="hcc-dept-task" data-graph-task="${esc(historyKey)}" data-graph-task-title="${esc(taskObj.title || taskObj.id)}" title="${esc(task)}"><small>${esc(taskObj.board || t('Task','Задача'))}${icon('arrow',12)}</small><strong>${esc(taskObj.title || taskObj.id)}</strong></button>` : `<div class="hcc-dept-task is-empty"><small>${t('Current task','Текущая задача')}</small><strong>${esc(task || (agent.kind === 'profile' ? t('No active assignment','Нет активного назначения') : t('No linked task','Задача не привязана')))}</strong></div>`}
@@ -1389,6 +1359,13 @@ export function bindGraph(ctx) {
       ctx.update();
     };
   });
+  container.querySelectorAll('[data-graph-focus]').forEach(button => {
+    button.onclick = () => {
+      const target = [...stage.querySelectorAll('[data-graph-node-id]')].find(node => node.dataset.graphNodeId === button.dataset.graphFocus);
+      target?.scrollIntoView({behavior: 'smooth',block: 'center',inline: 'nearest'});
+      target?.querySelector('[data-graph-agent]')?.focus({preventScroll:true});
+    };
+  });
   container.querySelectorAll('[data-graph-agent]').forEach(button => {
     button.onclick = () => {
       f.selected = button.dataset.graphAgent;
@@ -1399,6 +1376,7 @@ export function bindGraph(ctx) {
         const agent = model.agents.find(item => item.id === f.selected);
         if (agent) {
           const dialog = detail(agent.name, selectedPanel(agent,model,ctx));
+          if (agent.kind === 'profile') ctx.enrichEmployee?.(dialog,agent);
           dialog?.querySelector('[data-graph-detail]')?.remove();
           dialog?.querySelectorAll('[data-graph-task]').forEach(taskButton => {
             taskButton.onclick = () => {

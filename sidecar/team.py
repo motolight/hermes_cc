@@ -8,6 +8,7 @@ log mtimes and /proc metadata. No orchestration, no writes, no LLM calls.
 import json
 import os
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -413,7 +414,7 @@ def _profile_set(profiles):
 def _mention(body):
     """The profile a comment body addresses, if it names one."""
     match = MENTION.search(body if isinstance(body, str) else "")
-    return _profile_name(match and match.group(1))
+    return _profile_name(match.group(1).rstrip(".,;:!?") if match else None)
 
 
 def _delegator(task):
@@ -543,7 +544,14 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
         # over was both a delegation and a bind-handoff, and v2 drew both.  A mirror
         # that dropped one of them would silently remove a line old consumers counted.
         key = (origin, target, kind, legacy)
-        if key in seen or len(edges) >= MAX_EDGES:
+        if key in seen:
+            previous = next(edge for edge in edges
+                            if (edge["from"], edge["to"], edge["kind"], edge["type"]) == key)
+            if (_epoch(at) or 0) > (_epoch(previous.get("at")) or 0):
+                previous.update(active=bool(active), at=_stamp(at), task_id=_node_ref(task_id) if task_id else None,
+                                detail=display_text(detail, EDGE_DETAIL_LIMIT, single_line=True))
+            return
+        if len(edges) >= MAX_EDGES:
             return
         seen.add(key)
         edges.append({"from": origin, "to": target, "kind": kind,
@@ -585,7 +593,7 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
                     detail=f"bound for={assignee or 'unassigned'}")
             # Only a comment that names somebody speaks to a person; a bind comment is
             # a transfer of the card, which the task edge above already draws.
-            target = _mention(body)
+            target = None if body.lstrip().lower().startswith("[bind") else _mention(body)
             if target is None or not drawable(author) or not drawable(target):
                 continue
             at = _epoch(comment.get("ts"))
@@ -975,7 +983,7 @@ def apply_filters(snapshot, board=None, profile=None):
         data["pi_jobs"] = [job for job in snapshot.get("pi_jobs") or [] if job.get("board") == board]
         jobs = {job.get("job_id") for job in data["pi_jobs"]}
         data["agents"] = [dict(node) for node in snapshot.get("agents") or []
-                          if node.get("kind") not in MIRROR_NODE_KINDS or node.get("jobId") in jobs]
+                          if not node.get("jobId") or node.get("jobId") in jobs]
         for node in data["agents"]:
             current = node.get("current_task")
             if isinstance(current, dict) and current.get("board") != board:
@@ -1153,7 +1161,8 @@ def employee_detail(config, name, data, processes=None, now=None):
     worker = choose_worker_process(matched)
     command = command_source = step_started_ts = None
     if worker is not None and worker.get("cmdline"):
-        command, command_source, step_started_ts = worker["cmdline"], "worker", worker["step_started_ts"]
+        command = safe_command(worker["cmdline"])
+        command_source, step_started_ts = "worker", worker["step_started_ts"]
     elif jobs:
         command, command_source, step_started_ts = f"Pi: job {jobs[0]['job_id']}", "pi_job", jobs[0].get("started_at")
     step_duration_s = None
@@ -1163,6 +1172,10 @@ def employee_detail(config, name, data, processes=None, now=None):
     log_age = agent_log_age(config.hermes_home, name, now)
     last_progress_ts = utc(now - log_age) if log_age is not None else node.get("updatedAt")
     activity = employee_activity(node, jobs)
+    if isinstance(activity, dict) and activity.get("state") == "executing_command":
+        activity = {**activity, "detail": safe_command(activity.get("detail"))}
+    if isinstance(activity, dict) and activity.get("last_progress_ts"):
+        last_progress_ts = activity["last_progress_ts"]
     return {
         "name": name,
         "lead": name == LEAD_PROFILE,
@@ -1181,6 +1194,30 @@ def employee_detail(config, name, data, processes=None, now=None):
                      "task": job.get("task"), "pi_thinking": job.get("pi_thinking"),
                      "activity": job.get("activity")} for job in jobs[:MAX_EMPLOYEE_JOBS]],
     }
+
+
+def safe_command(value):
+    """Display an executable and a known operation, never arbitrary command arguments."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = shlex.split(value)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    executable = parts[0].replace("\\", "/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", executable) or _SECRET.search(executable):
+        return None
+    result = executable
+    if len(parts) > 1:
+        if executable in {"git", "git.exe"} and parts[1] in {"status", "diff", "log", "show", "fetch", "pull", "push", "commit", "checkout", "switch", "branch", "add"}:
+            result += " " + parts[1]
+        elif re.fullmatch(r"(?:python[0-9.]*|node|ruby)(?:\.exe)?", executable):
+            script = parts[1].replace("\\", "/").rsplit("/", 1)[-1]
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}\.(?:py|js|mjs|rb)", script) and not _SECRET.search(script):
+                result += " " + script
+    return result
 
 
 def current_task(name, tasks, jobs, running=True):
@@ -1260,6 +1297,13 @@ def collect_team(config, tasks, agents, runs, usage, events, epoch):
             node["state"], node["reasoning"], node["tokens"] = info.get("state", "unknown"), entry["reasoning"], info.get("tokens")
             agents.append(node)
 
+    roles = {entry["name"]: entry for entry in roster}
+    for node in agents:
+        if node.get("kind") == "profile" and node.get("profile") in roles:
+            role = roles[node["profile"]]
+            node["department_role"] = role.get("role")
+            node["is_lead"] = bool(role.get("lead"))
+
     profile_of = {node.get("id"): node.get("profile") for node in agents}
     for node in runs:
         profile_of.setdefault(node.get("id"), node.get("profile"))
@@ -1287,9 +1331,19 @@ def collect_team(config, tasks, agents, runs, usage, events, epoch):
     # Hierarchy last: it needs the finished roster, the jobs and the live nodes.
     apply_hierarchy(agents, pi_jobs, [*agents, *runs], epoch)
     for node in agents:
+        if node.get("kind") == "subagent" and not node.get("jobId") and str(node.get("parent") or "").startswith("pi_job:"):
+            node["jobId"] = node["parent"][len("pi_job:"):]
         jobs = pi_jobs if node.get("kind") == "profile" else [job for job in pi_jobs
                 if job.get("job_id") == node.get("jobId")]
+        if node.get("kind") in MIRROR_NODE_KINDS and jobs and not node.get("profile"):
+            node["profile"] = jobs[0].get("profile")
         node["current_task"] = current_task(node.get("profile"), tasks, jobs, running=node.get("kind") == "profile")
+        if node.get("kind") != "profile":
+            binding = next((job for job in jobs if job.get("board") and job.get("task")), None)
+            card = next((task for task in tasks if binding and task.get("id") == f"{binding['board']}:{binding['task']}"), {})
+            node["bound_task"] = ({"id": f"{binding['board']}:{binding['task']}", "board": binding["board"],
+                                   "title": card.get("title"), "status": card.get("status"), "source": "pi_job",
+                                   "job_id": binding["job_id"]} if binding else None)
         if node.get("kind") == "profile":
             node.setdefault("task", (node["current_task"] or {}).get("id"))
         if node.get("kind") == "subagent" and node.get("parent") and len(edges) < MAX_EDGES:

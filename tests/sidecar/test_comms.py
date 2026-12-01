@@ -26,7 +26,7 @@ def test_comment_kinds_mentions_and_thread_identity(tmp_path):
     assert all(event["channel"] == "communication" for event in events)
     assert [event["at"] for event in events] == sorted([event["at"] for event in events], reverse=True)
     wake = events[0]
-    assert wake["from"] == "bridge" and wake["to"] == "atlas" and wake["profile"] == "bridge"
+    assert wake["from"] == "bridge" and wake["to"] is None and wake["profile"] == "bridge"
     assert wake["title"] == "Wake signal" and wake["source"] == "kanban"
     assert wake["task"] == wake["thread"] == "dept-x:t_run"
     assert wake["id"] == "dept-x:t_run:c5" and wake["board"] == "dept-x"

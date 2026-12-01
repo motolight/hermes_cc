@@ -5,7 +5,7 @@
 .is-department .hcc-graph-stage { background: radial-gradient(ellipse at 50% 0, #172b4659, transparent 55%), radial-gradient(circle,#9bb4cf20 1px,transparent 1px) #0b111c; background-size: 100% 100%,24px 24px; --field-line: #6d8bac0c; }
 .is-department .hcc-panel-title { min-height: 60px; padding: 18px 22px; background: color-mix(in srgb,var(--panel) 90%,#162a43); }
 .is-department .hcc-panel-title h2 { font-size: 14px; letter-spacing: -.01em; }
-.hcc-dept-node { position: absolute; transform: translate(-50%,-50%); box-sizing: border-box; width: 246px; height: 188px; border: 1px solid #334258; border-radius: 12px; background: linear-gradient(140deg,#1b2636,#151e2c); box-shadow: 0 6px 20px #0003; color: #e6edf7; padding: 12px; overflow: hidden; }
+.hcc-dept-node { position: absolute; transform: translate(-50%,-50%); box-sizing: border-box; width: 246px; height: 176px; border: 1px solid #334258; border-radius: 12px; background: linear-gradient(140deg,#1b2636,#151e2c); box-shadow: 0 6px 20px #0003; color: #e6edf7; padding: 12px; overflow: hidden; }
 .hcc-dept-node.is-lead { border-color: #537bc0; background: linear-gradient(135deg,#223759,#18273d); box-shadow: 0 0 30px #4e8bd51a; }
 .hcc-dept-node.is-selected { border-color: #95bbff; box-shadow: 0 0 0 2px #729de72e,0 8px 26px #0004; }
 .hcc-dept-caption { position: absolute; color: #7a8ea9; font: 9px var(--mono); letter-spacing: .12em; pointer-events: none; }
@@ -18,14 +18,14 @@
 .hcc-dept-person .node-label strong { font: 650 14px/1.2 var(--font,system-ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hcc-dept-person .node-label small { color: #94a5bc; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hcc-dept-person .node-status { flex: 0 0 auto; height: 6px; width: 6px; border-radius: 50%; background: var(--status,#7b899e); }
-.hcc-dept-state { display: flex; gap: 6px; align-items: center; color: #b6c4d7; margin-top: 12px; font-size: 11px; height: 16px; }
+.hcc-dept-state { display: flex; gap: 6px; align-items: center; color: #b6c4d7; margin-top: 8px; font-size: 11px; height: 16px; }
 .hcc-dept-state > span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hcc-dept-state > i { flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: #7d8ca2; }
 .hcc-dept-state > time { font: 10px var(--mono); color: #9cacc2; }
-.hcc-dept-progress { display: flex; align-items: center; gap: 5px; color: #7f91ac; font-size: 10px; margin: 8px 0 0; }
+.hcc-dept-progress { display: flex; align-items: center; gap: 5px; color: #7f91ac; font-size: 10px; margin: 6px 0 0; }
 .hcc-dept-progress strong { font-weight: 400; color: #b4c1d3; }
 .hcc-dept-progress > span { margin-left: auto; color: #b4a8e8; }
-.hcc-dept-task { box-sizing: border-box; display: grid; gap: 5px; width: 100%; text-align: left; padding: 9px 10px; margin-top: 12px; border: 1px solid #536e913b; border-radius: 7px; background: #0c152285; color: #d3e2f5; cursor: pointer; min-width: 0; }
+.hcc-dept-task { box-sizing: border-box; display: grid; gap: 5px; width: 100%; text-align: left; padding: 9px 10px; margin-top: 8px; border: 1px solid #536e913b; border-radius: 7px; background: #0c152285; color: #d3e2f5; cursor: pointer; min-width: 0; }
 .hcc-dept-task small { display: flex; align-items: center; gap: 8px; color: #819cbf; font: 9px var(--mono); white-space: nowrap; overflow: hidden; }
 .hcc-dept-task small svg { margin-left: auto; flex: 0 0 auto; }
 .hcc-dept-task strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 500; }
@@ -58,3 +58,9 @@
 [data-theme="light"] .hcc-dept-task:not(.is-empty):hover { background: #dfebfb; }
 @media (max-width: 700px) { .hcc-graph-layout:has(.is-department) > .hcc-graph-side { display: flex; max-height: none; } .is-department .hcc-panel-title { padding: 14px; } .is-department .hcc-graph-subline { font-size: 10px; } }
 @media (prefers-reduced-motion: reduce) { .hcc-world-svg .hcc-edge.is-live > path:not(.hcc-edge-hit), .is-department .hcc-map-message { animation: none; } }
+
+.hcc-dept-focus { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding: 2px 0 12px; }
+.hcc-dept-focus > span { color:var(--muted); font-size:11px; margin-right:4px; }
+.hcc-dept-focus button { display:flex; align-items:center; gap:7px; padding:6px 9px; border:1px solid var(--line); background:var(--panel); color:var(--text); border-radius:8px; font-size:12px; cursor:pointer; }
+.hcc-dept-focus button:hover { border-color:var(--accent); }
+.hcc-dept-focus small { color:var(--muted); font-size:10px; }

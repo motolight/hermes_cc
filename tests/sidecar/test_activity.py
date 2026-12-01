@@ -303,9 +303,9 @@ def test_generating_reports_stream_growth_toward_the_inference_endpoint():
     assert growing["last_progress_ts"] == utc(NOW - 1.0)  # progress evidence, not job.updated_at
 
     unmeasurable = classify(TREE, [100], streams=[stream(101)], job=facts())
-    assert unmeasurable["state"] == "generating" and unmeasurable["detail"].endswith(" open")
+    assert unmeasurable["state"] == "processing_context"
     idle = classify(TREE, [100], streams=[stream(101, growth=0)], job=facts())
-    assert idle["state"] == "generating" and idle["detail"].endswith(" idle")
+    assert idle["state"] == "processing_context"
 
 
 def test_an_idle_endpoint_stream_yields_to_local_work():
@@ -325,14 +325,12 @@ def test_an_idle_endpoint_stream_yields_to_a_delegated_worker():
     assert [node["id"] for node in result["nested"]] == ["pid:102"]
 
 
-def test_an_open_endpoint_stream_is_generating_when_nothing_else_runs():
+def test_an_open_endpoint_stream_does_not_prove_generation():
     silent = {"job": facts(turns=False), "jsonl_ages": {"s-1.jsonl": 500.0}}
     idle = classify(TREE, [100], streams=[stream(101, growth=0)], **silent)
-    assert (idle["state"], idle["detail"]) == ("generating",
-                                               "inference stream 10.0.0.5:8000 idle")
+    assert idle["state"] == "unknown"
     unknown = classify(TREE, [100], streams=[stream(101)], **silent)
-    assert (unknown["state"], unknown["detail"]) == ("generating",
-                                                     "inference stream 10.0.0.5:8000 open")
+    assert unknown["state"] == "unknown"
 
 
 def test_endpoint_sockets_of_other_processes_are_not_mine():
@@ -345,7 +343,7 @@ def test_executing_command_names_the_child_and_its_start():
     tree = {100: (1, T0, RUNNER), 111: (100, T0 + 40, "git status --porcelain")}
     result = classify(tree, [100], job=facts(), jsonl_ages={"s-1.jsonl": 500.0})
     assert result["state"] == "executing_command"
-    assert result["detail"] == "git status --porcelain"
+    assert result["detail"] == "git status"
     assert result["since_ts"] == utc(T0 + 40)
 
 

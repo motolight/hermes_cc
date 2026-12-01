@@ -24,11 +24,11 @@ import sqlite3
 import time
 from pathlib import Path
 
-from comms import comment_body, comment_kind, mention
+from comms import comment_body, comment_kind, comment_recipient, correlate_pi_events
 from kanban import BOARD_SLUG, _at, _detail_json, _detail_text, _task_label, board_registry
-from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs
+from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs, attach_transcripts, bridge_node
 from safe_text import display_text
-from team import KANBAN_REF, OPEN_PI_STATUSES, PROFILE_NAME
+from team import KANBAN_REF, OPEN_PI_STATUSES, PROFILE_NAME, parse_job
 from telemetry import SECRET_LIKE as _SECRET, label, open_db, timestamp, utc
 
 # Entry text limits, mirroring the card-detail limits the text came from.
@@ -52,6 +52,7 @@ TEXT_COLUMNS = frozenset({"payload", "body"})
 # /snapshot: a preview of the recently active cards a board already lists.
 SNAPSHOT_CARDS = 8
 SNAPSHOT_ENTRIES_PER_CARD = 10
+SNAPSHOT_TEXT_LIMIT = 200
 SNAPSHOT_JOB_SCAN = 120
 SNAPSHOT_HISTORY_BYTES = 40 * 1024
 # A preview may only look at the newest job directories, not all 400 of them.
@@ -166,7 +167,7 @@ def _entry_from_comment(row, *, card, assignee, card_open, now):
     if kind == "result":
         # A callback's value is the artifact it points at; keep the path, drop the prose.
         text = _detail_text(raw)
-    result = entry(at, kind, actor=author, target=mention(raw) or (assignee if assignee != author else None),
+    result = entry(at, kind, actor=author, target=comment_recipient(raw),
                  text=text, source="kanban",
                  active=0 <= now - epoch <= MESSAGE_ACTIVE_WINDOW_S,
                  ref=f"{card}#c{ident}")
@@ -197,8 +198,8 @@ def _entry_from_event(row, *, actor, card_open):
 
 def _event_text(row, payload):
     """The most specific thing an event row says about itself."""
-    text = next((clip for key in EVENT_TEXT_KEYS
-                 if (clip := _clip(payload.get(key), TEXT_LIMIT))), None)
+    text = next((clean for key in EVENT_TEXT_KEYS
+                 if (clean := _detail_text(payload.get(key)))), None)
     if payload.get("exit_code") is not None:
         fact = f"exit_code={payload['exit_code']}"
         text = f"{text} ({fact})" if text else fact
@@ -252,17 +253,19 @@ def _job_entries(doc, *, now):
     if finished is not None and not open_job:
         add(finished, "job", f"job {status}", active=False)
         if isinstance(doc.get("final_result"), str) and doc["final_result"].strip():
-            add(finished, "result", doc["final_result"], actor_value=job_id, target=actor, active=False)
+            recipient = actor if delivery.get("ok") is True and delivery.get("attempted") is True else None
+            add(finished, "result", doc["final_result"], actor_value=job_id, target=recipient, active=False)
     elif updated is not None and status in ("cancelled", "canceled"):
         add(updated, "job", "job cancelled", active=False)
     for index, feedback in enumerate(doc.get("feedbacks") if isinstance(doc.get("feedbacks"), list) else []):
         if not isinstance(feedback, dict):
             continue
         at = timestamp(feedback.get("at")) or updated
-        if at is None or not _text(feedback.get("text")):
+        if at is None or not _detail_text(feedback.get("text")):
             continue
-        entries.append(entry(utc(at), "rework", actor=actor, target=job_id,
-                             text=_text(feedback.get("text")), source="bridge",
+        feedback_origin = feedback.get("origin") if isinstance(feedback.get("origin"), dict) else {}
+        entries.append(entry(utc(at), "rework", actor=_profile(feedback_origin.get("profile")), target=job_id,
+                             text=_detail_text(feedback.get("text")), source="bridge",
                              active=open_job, ref=f"{job_id}#f{index}"))
     return entries
 
@@ -289,6 +292,9 @@ def _rows(db, table, task_id, fields, limit, before=None, ref_prefix=""):
     if not {"task_id", "created_at"} <= columns:
         return [], False
     ident = "id" if "id" in columns else "rowid"
+    # SQLite REAL can hold finer precision than ISO microseconds. Compare the same
+    # canonical timestamp used by the cursor *before* LIMIT, including tied row refs.
+    db.create_function("hcc_history_at", 1, lambda value: utc(timestamp(value)), deterministic=True)
     # The identity and the timestamp are what every entry is built from, so they are
     # projected whether or not the caller asked for them; asking twice is not a reason
     # to name a column twice either.
@@ -301,12 +307,12 @@ def _rows(db, table, task_id, fields, limit, before=None, ref_prefix=""):
                       if table == "task_events" and "kind" in columns else ""), [task_id]
     if before:
         at, source_name, ref = before[:3]
-        clause += (f" AND (created_at < ? OR (created_at = ? AND "
+        clause += (f" AND (hcc_history_at(created_at) < ? OR (hcc_history_at(created_at) = ? AND "
                   f"('kanban' < ? OR ('kanban' = ? AND (? || CAST({ident} AS TEXT)) <= ?))))")
-        values.extend((timestamp(at), timestamp(at), source_name, source_name, ref_prefix, ref))
+        values.extend((at, at, source_name, source_name, ref_prefix, ref))
     values.append(limit + 1)
     rows = db.execute(f"SELECT {ident} AS id, created_at{', ' + ', '.join(project) if project else ''}"
-                      f" FROM {table} WHERE task_id = ?{clause} ORDER BY created_at DESC, CAST({ident} AS TEXT) DESC LIMIT ?",
+                      f" FROM {table} WHERE task_id = ?{clause} ORDER BY hcc_history_at(created_at) DESC, CAST({ident} AS TEXT) DESC LIMIT ?",
                       values).fetchall()
     return [dict(row) for row in rows[:limit]], len(rows) > limit
 
@@ -444,14 +450,36 @@ def decode_cursor(value):
         decoded = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
         if not isinstance(decoded, list) or len(decoded) != 5 or not all(isinstance(item, str) for item in decoded):
             raise ValueError
-        if timestamp(decoded[0]) is None or decoded[1] not in {"kanban", "bridge"}:
+        if timestamp(decoded[0]) is None or decoded[1] not in {"kanban", "bridge", "pi-session"}:
             raise ValueError
         return tuple(decoded)
     except (ValueError, UnicodeError, TypeError):
         raise ValueError("invalid history cursor") from None
 
 
-def task_history(home, jobs_dir, board, task_id, now, deadline, cursor=None):
+def subagent_history(documents, pi_sessions, now, deadline):
+    if pi_sessions is None:
+        return [], []
+    jobs = [(bridge_node(doc.get("job_id"), doc, {}, False, {}, now), doc)
+            for doc in documents if label(doc.get("job_id"))]
+    events, missing, limits = [], set(), set()
+    attach_transcripts(jobs, Path(pi_sessions), [], [], events, missing, limits, deadline)
+    correlate_pi_events(events, [parse_job(doc["job_id"], doc, now) for _, doc in jobs])
+    rows = []
+    for event in events:
+        at = timestamp(event.get("at"))
+        if at is None:
+            continue
+        result = entry(utc(at), "delegate" if event.get("kind") == "delegation" else event.get("kind"),
+                       actor=event.get("from_id"), target=event.get("to_id"), text=event.get("body"),
+                       source="pi-session", active=0 <= now - at <= MESSAGE_ACTIVE_WINDOW_S, ref=event.get("id"))
+        if isinstance(event.get("body"), str) and event["body"].endswith("…"):
+            result["text_truncated"] = True
+        rows.append(result)
+    return rows, sorted(missing | limits)
+
+
+def task_history(home, jobs_dir, board, task_id, now, deadline, cursor=None, pi_sessions=None):
     """Full history of one card: ``(payload, reason)``.
 
     ``payload`` is None when the board or the card does not exist, and ``reason`` then
@@ -465,6 +493,8 @@ def task_history(home, jobs_dir, board, task_id, now, deadline, cursor=None):
         return None, reason
     documents, jobs_limited = job_documents(jobs_dir, board, task_id, deadline)
     entries, stats = assemble(task, events, comments, documents, now=now, entries=MAX_EVENTS_PER_CARD + MAX_COMMENTS_PER_CARD + MAX_HISTORY_JOBS * 8)
+    child_entries, child_limits = subagent_history(documents, pi_sessions, now, deadline)
+    entries.extend(child_entries)
     entries = sorted((item for item in entries if before is None or history_key(item) < before), key=history_key)
     more = limited or len(entries) > 100
     entries = entries[-100:]
@@ -477,9 +507,9 @@ def task_history(home, jobs_dir, board, task_id, now, deadline, cursor=None):
             "title": _clip(task.get("title"), TITLE_LIMIT), "status": stats["card_status"],
             "assignee": _task_label(task.get("assignee")),
             "entries": entries, "count": len(entries),
-            "truncated": bool(more or jobs_limited or stats["truncated"] or any(item.get("text_truncated") for item in entries)),
+            "truncated": bool(more or jobs_limited or child_limits or stats["truncated"] or any(item.get("text_truncated") for item in entries)),
             "next_cursor": next_cursor,
-            "source_limits": ["Pi job scan exceeded its time or record budget"] if jobs_limited else [],
+            "source_limits": (["Pi job scan exceeded its time or record budget"] if jobs_limited else []) + child_limits,
             "stats": {"assembled": stats["assembled"], "noise": stats["noise"],
                       "jobs": len(documents), "events": len(events), "comments": len(comments)}}, "ok"
 
@@ -544,13 +574,20 @@ def snapshot_history(home, jobs_dir, tasks, now, deadline):
                                       entries=SNAPSHOT_ENTRIES_PER_CARD, with_row=False)
             if not entries:
                 continue
+            preview_clipped = False
+            for item in entries:
+                text = item.get("text")
+                if isinstance(text, str) and len(text) > SNAPSHOT_TEXT_LIMIT:
+                    item["text"] = display_text(text, SNAPSHOT_TEXT_LIMIT, single_line=True)
+                    item["text_truncated"] = True
+                    preview_clipped = True
             history[reference(board, task["id"])] = {
                 "count": len(entries),
                 "newest_at": max((item["at"] for item in entries if item["at"]), default=None),
                 "active_count": sum(1 for item in entries if item["active"]),
                 # The preview is a window, not a census: say when the card has more than
                 # the window shows, so a reader asks /task/history instead of concluding.
-                "truncated": bool(stats["truncated"] or _limited or jobs_limited),
+                "truncated": bool(stats["truncated"] or _limited or jobs_limited or preview_clipped),
                 "entries": entries,
             }
     return _fit(history)

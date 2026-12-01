@@ -152,7 +152,7 @@ def test_employee_detail_prefers_worker_process(tmp_path):
     start = now - 55
     processes = {4321: (1, start, "python3 worker.py --task t_run")}
     detail = team.employee_detail(config, "atlas", snapshot, processes=processes, now=now)
-    assert detail["command"] == "python3 worker.py --task t_run"
+    assert detail["command"] == "python3 worker.py"
     assert detail["command_source"] == "worker"
     assert 50 <= detail["step_duration_s"] <= 60
 

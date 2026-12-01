@@ -145,6 +145,8 @@ def event(node, key, kind, title, at, *, sender=None, recipient=None, body=None,
         "toName": node["name"] if recipient == node["id"] else None,
         "body": body, "reason": reason, "thread": thread or node["id"],
         "project": node["project"], "team": None, "session": node["session"], "href": node["href"],
+        "job_id": node.get("jobId"),
+        "executor_id": node["id"], "executor_kind": node.get("kind"),
     }
 
 

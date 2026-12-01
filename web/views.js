@@ -478,6 +478,7 @@ function eventParty(ctx, event, side) {
   const id = side === 'from' ? event.from : event.to;
   const other = side === 'from' ? event.to : event.from;
   const typed = side === 'from' ? event.from_id : event.to_id;
+  if (typeof typed === 'string' && typed.startsWith('profile:')) return agentName(ctx, typed);
   if (typeof typed === 'string' && typed.startsWith('pi_job:')) {
     return `${ctx.t('Pi job', 'Задание Pi')} ${typed.slice('pi_job:'.length)}`;
   }
@@ -1199,7 +1200,7 @@ export function invalidateInspector() {
 function taskHistorySignal(data, ref) {
   const task = list(data.tasks).find(row => taskReference(row.board, row.id)?.key === ref.key);
   const events = [...list(data.events), ...list(data.communications)].filter(item => eventTaskReference(item)?.key === ref.key);
-  return JSON.stringify([task?.status, task?.assignee, data.taskPreviews?.[ref.key]?.entries,
+  return JSON.stringify([task?.title, task?.updatedAt, task?.status, task?.assignee, data.taskPreviews?.[ref.key]?.entries,
     events.map(item => [item.id, item.active, item.at, item.kind])]);
 }
 
@@ -1295,7 +1296,8 @@ export function openTask(ctx, board, id, task) {
       history.payload = {...payload, entries: mergeTimeline(retained, entries)};
       history.preview = false;
       if (!cursor) {
-        record = {...record, title: record.title || payload.title, status: payload.status || record.status, assignee: payload.assignee ?? record.assignee};
+        record = {...record, title: payload.title || record.title, status: payload.status || record.status,
+          assignee: Object.hasOwn(payload, 'assignee') ? payload.assignee : record.assignee};
         drawHeading();
       }
     } catch {
@@ -1317,22 +1319,24 @@ export function openTask(ctx, board, id, task) {
     bindInspector(details, ctx);
     details.querySelector('[data-hv-task-detail-retry]')?.addEventListener('click', loadDetails);
   };
-  async function loadDetails() {
+  let detailRequest = 0;
+  async function loadDetails(quiet = false) {
+    const request = ++detailRequest;
     if (typeof ctx.taskDetail !== 'function') {
       drawDetails();
       return;
     }
-    drawDetails(`<p class="hv-detail-loading" role="status">${ctx.esc(ctx.t('Loading Kanban details…', 'Загружаются подробности Kanban…'))}</p>`);
+    if (quiet !== true) drawDetails(`<p class="hv-detail-loading" role="status">${ctx.esc(ctx.t('Loading Kanban details…', 'Загружаются подробности Kanban…'))}</p>`);
     try {
       const value = await ctx.taskDetail(ctx.demo ? ref.id : ref.key);
-      if (!isCurrent()) return;
+      if (!isCurrent() || request !== detailRequest) return;
       if (!value || typeof value !== 'object') throw new Error('Invalid task');
       record = {...record, ...value};
       drawHeading();
       drawDetails();
       if (ctx.demo || history.failed) drawTimeline();
     } catch {
-      if (!isCurrent()) return;
+      if (!isCurrent() || request !== detailRequest) return;
       drawDetails(`<div class="hv-detail-loading"><p role="status">${ctx.esc(ctx.t('Kanban details are unavailable.', 'Подробности Kanban недоступны.'))}</p>
         <button type="button" class="hv-inline-action" data-hv-task-detail-retry>${ctx.esc(ctx.t('Retry details', 'Повторить загрузку подробностей'))}</button></div>`);
     }
@@ -1342,6 +1346,7 @@ export function openTask(ctx, board, id, task) {
     const next = taskHistorySignal(data, ref);
     if (next === signal) return;
     signal = next;
+    void loadDetails(true);
     if (history.loading) refreshPending = true;
     else void loadHistory(true);
   };

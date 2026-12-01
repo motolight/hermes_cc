@@ -15,7 +15,7 @@ from pathlib import Path
 from kanban import board_registry
 from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs
 from safe_text import display_text
-from team import KANBAN_REF, PROFILE_NAME
+from team import KANBAN_REF, PROFILE_NAME, BIND_REF, DELEGATION_BIND
 from telemetry import label, open_db, source, sqlite_columns, timestamp, utc
 
 WINDOW_SECONDS = 7 * 86400
@@ -61,10 +61,19 @@ def mention(body):
     if not isinstance(body, str):
         return None
     for match in MENTION.finditer(body):
-        name = label(match[1])
+        name = label(match[1].rstrip(".,;:!?"))
         if name and PROFILE_NAME.fullmatch(name):
             return name
     return None
+
+
+def comment_recipient(body):
+    """Only a structured job binding or an explicit mention establishes a receiver."""
+    text = body.strip() if isinstance(body, str) else ""
+    if BIND_PREFIX.match(text):
+        found = BIND_REF.match(text)
+        return f"pi_job:{found[1]}" if found and DELEGATION_BIND.match(text) else None
+    return mention(text)
 
 
 def _comment_rows(db, since, limit):
@@ -108,7 +117,7 @@ def comment_events(rows, board):
             "kind": kind,
             "at": at,
             "from": author,
-            "to": mention(raw) or label(row["assignee"]),
+            "to": comment_recipient(raw),
             "body": comment_body(raw),
             "title": TITLES[kind],
             "thread": reference,
@@ -271,7 +280,7 @@ def team_communications(events, jobs, nodes, now):
         add(f"delegate:{ident}", "delegation", job.get("created_at"), origin, target, job,
             f"Pi job {ident} delegated", job.get("open"))
         if job.get("finished_at"):
-            add(f"result:{ident}", "result", job["finished_at"], target, origin, job,
+            add(f"result:{ident}", "result", job["finished_at"], target, None, job,
                 f"Pi job {ident}: {job.get('status') or 'unknown'}")
         wake = merged.get(f"wake:{ident}")
         if wake:
@@ -291,3 +300,32 @@ def team_communications(events, jobs, nodes, now):
                 node["parent"], node["id"], job, f"Subagent {node.get('name') or node['id']} started",
                 node.get("active"))
     return sorted(merged.values(), key=lambda event: event.get("at") or "", reverse=True)[:MAX_COMMS_EVENTS]
+
+
+def correlate_pi_events(events, jobs):
+    """Keep the rich native event body, sharing identity and resolved endpoints with the tape."""
+    by_job = {job["job_id"]: job for job in jobs}
+    for event in events:
+        job = by_job.get(event.get("job_id"))
+        if job is None:
+            continue
+        profile = f"profile:{job['profile']}" if job.get("profile") else None
+        target = f"pi_job:{job['job_id']}"
+        kind = event.get("kind")
+        if event.get("executor_kind") == "subagent":
+            child = event.get("executor_id")
+            if kind == "delegation":
+                event.update(id=f"{child}:started", from_id=target, to_id=child)
+            elif kind in {"result", "error"}:
+                event.update(from_id=child, to_id=target if event.get("to") else None)
+        elif kind == "delegation":
+            event.update(id=f"delegate:{job['job_id']}", from_id=profile, to_id=target)
+        elif kind == "result":
+            event.update(id=f"result:{job['job_id']}", from_id=target,
+                         to_id=profile if event.get("to") else None)
+        elif kind == "feedback":
+            event.update(from_id=profile if event.get("from") else None, to_id=target)
+        event.update(profile=job.get("profile"), board=job.get("board"))
+        if job.get("board") and job.get("task"):
+            event["task"] = event["thread"] = f"{job['board']}:{job['task']}"
+    return events

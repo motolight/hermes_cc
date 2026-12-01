@@ -153,29 +153,36 @@ function channelOf(event) {
 
 // The topology the snapshot justifies, computed here from raw JSON so the
 // rendered graph is measured against the data rather than against itself.
-function expectedProfileLinks(raw) {
-  const cards = new Map((raw.tasks || []).map(task => [task.id, task]));
-  const jobs = new Map((raw.pi_jobs || []).map(job => [job.job_id, job]));
-  const endpoint = (value) => {
-    const [prefix, ...rest] = String(value || '').split(':');
-    const tail = rest.join(':');
-    const profile = (name) => profilePattern.test(name || '') ? `profile:${name}` : null;
-    if (!tail) return profile(value);
-    if (prefix === 'profile') return profile(tail);
-    if (prefix === 'card') return profile(cards.get(tail)?.assignee);
-    if (prefix === 'pi_job') return profile(jobs.get(tail)?.profile);
-    return null;
+function expectedProfileLinks(raw, visible) {
+  const inventory = new Set([...(raw.agents || []),...(raw.piAgents || [])].map(agent => agent.id));
+  const card = value => {
+    const candidates = (raw.tasks || []).filter(task => task.id === value || `${task.board}:${task.id}` === value || task.id.split(':').at(-1) === value);
+    return candidates.length === 1 ? candidates[0] : null;
   };
+  const jobs = new Map((raw.pi_jobs || []).map(job => [job.job_id,job]));
+  const profile = name => inventory.has(name) ? name : inventory.has(`profile:${name}`) ? `profile:${name}` : null;
+  const endpoint = value => {
+    if (inventory.has(value)) return value;
+    if (String(value).startsWith('card:')) return profile(card(value.slice(5))?.assignee);
+    if (String(value).startsWith('pi_job:')) return profile(jobs.get(value.slice(7))?.profile);
+    return profile(value);
+  };
+  const aliases = {delegate:'delegation',handoff:'dependency',dm:'message',pi_job:'delegation',task:'delegation',feedback:'message',result:'message'};
   const links = new Map();
   for (const edge of raw.edges || []) {
-    const from = endpoint(edge.from);
-    const to = endpoint(edge.to);
-    if (!from || !to || from === to) continue;
-    const kind = {delegate: 'delegation', handoff: 'dependency', dm: 'message', pi_job: 'observed'}[edge.type] || 'observed';
-    links.set(`${from}>${to}`, kind);
+    const from = endpoint(edge.from), to = endpoint(edge.to);
+    if (!from || !to || from === to || !visible.has(from) || !visible.has(to)) continue;
+    const input = edge.kind || edge.type;
+    const kind = aliases[input] || input || 'observed';
+    links.set(`${from}>${to}>${kind}`,kind);
   }
   return links;
 }
+
+const canvasNodes = html => new Set([
+  ...[...html.matchAll(/data-graph-node-id="([^"]+)"/g)].map(match => match[1]),
+  ...[...html.matchAll(/class="hcc-node[^"]*"[^>]*?data-graph-agent="([^"]+)"/g)].map(match => match[1]),
+]);
 
 function openJobsByProfile(raw) {
   const counts = new Map();
@@ -218,10 +225,12 @@ function verifyGraph(graphHtml, raw) {
   check('edges are drawn', Boolean(edgesGroup), edgesGroup ? 'group found' : 'no edge group');
   check('every drawn line explains itself', titled === drawn.length,
     `${drawn.length} lines, ${titled} tooltips`);
-  const links = expectedProfileLinks(raw);
+  const nodes = canvasNodes(graphHtml);
+  const links = expectedProfileLinks(raw,nodes);
+  const drawnEndpoints = new Set([...graphHtml.matchAll(/data-graph-link="([^"]+)" data-graph-from="([^"]+)" data-graph-to="([^"]+)"/g)].map(match => `${match[2]}>${match[3]}>${match[1]}`));
   check('employee links reach the topology',
-    drawn.length >= links.size + (raw.piLinks || []).length,
-    `${drawn.length} paths for ${links.size} employee links and ${(raw.piLinks || []).length} Pi links`);
+    [...links.keys()].every(key => drawnEndpoints.has(key)),
+    `missing grounded directed links: ${[...links.keys()].filter(key => !drawnEndpoints.has(key)).join(', ') || 'none'}`);
   for (const kind of new Set(links.values())) {
     check(`edge kind ${kind} is drawn`, drawn.includes(kind), drawn.join(','));
   }
@@ -236,7 +245,6 @@ function verifyGraph(graphHtml, raw) {
   const wakes = wakeLines(raw);
   // Only a line whose two nodes are actually on the canvas can be required: the map shows
   // a limited number of nodes, and a truncated one is not a missing edge.
-  const nodes = new Set([...graphHtml.matchAll(/class="hcc-node[^"]*"[^>]*?data-graph-agent="([^"]+)"/g)].map(m => m[1]));
   for (const kind of drawnPiLinks) {
     const anchored = piLinks.filter(link => link.kind === kind
       && nodes.has(link.from) && nodes.has(link.to));
@@ -256,7 +264,7 @@ function verifyGraph(graphHtml, raw) {
     }
   }
   const openJobs = openJobsByProfile(raw);
-  const badge = /class="node-pi[^"]*"[^>]*>[^<]*<svg/.test(graphHtml);
+  const badge = /class="node-pi[^"]*"[^>]*>[^<]*<svg/.test(graphHtml) || /title="Open Pi jobs">Pi · /.test(graphHtml);
   check('open Pi jobs badge matches the jobs on the wire', badge === (openJobs.size > 0),
     `badge ${badge}, profiles with open jobs ${[...openJobs.keys()]}`);
   check('node coordinates stay finite', !/left:NaN|top:NaN/.test(graphHtml));
@@ -294,23 +302,6 @@ function verifyGraph(graphHtml, raw) {
   for (const route of [raw.recentPi, raw.recentPiDelegation]) {
     for (const node of route?.nodes || []) if (node?.id) grounded.add(node.id);
   }
-  const evidenced = [...(raw.employees || []), ...(raw.agents || []), ...(raw.tasks || []),
-    ...(raw.pi_jobs || []), ...(raw.stalls || [])]
-    .flatMap(item => typeof item === 'string' ? [item] : [item?.profile, item?.assignee, item?.name]);
-  for (const name of evidenced) {
-    if (typeof name === 'string' && profilePattern.test(name)) grounded.add(`profile:${name}`);
-  }
-  for (const edge of raw.edges || []) {
-    for (const value of [edge?.from, edge?.to]) {
-      if (typeof value !== 'string' || !value) continue;
-      const [prefix, ...rest] = value.split(':');
-      const tail = rest.join(':');
-      // A bare name is already a profile; a typed endpoint earns a node only
-      // through what it resolves to, and that resolution is inventory evidence.
-      const name = tail ? (prefix === 'profile' ? tail : null) : value;
-      if (name && profilePattern.test(name)) grounded.add(`profile:${name}`);
-    }
-  }
   const kindOf = new Map([...graphHtml.matchAll(/data-graph-agent="([^"]*)"[^>]*data-graph-node-kind="([^"]*)"/g)]
     .map(match => [attrValue(match[1]), attrValue(match[2])]));
   const drawnIds = [...new Set([...graphHtml.matchAll(/data-graph-agent="([^"]*)"/g)].map(match => attrValue(match[1])))];
@@ -331,9 +322,10 @@ function verifyGraph(graphHtml, raw) {
     const hangable = parented.filter(agent => nodes.has(agent.id) && nodes.has(agent.parent));
     check('every parented member hangs off its drawn parent', connectors === hangable.length,
       `${connectors} connectors for ${hangable.length} parented members on the canvas`);
-    const absent = (raw.agents || []).filter(agent => agent?.id && !nodes.has(agent.id))
-      .map(agent => agent.id);
-    check('the whole roster is on the canvas', absent.length === 0,
+    const absent = (raw.agents || []).filter(agent => agent?.id && agent.kind === 'profile' && !nodes.has(agent.id)).map(agent => agent.id);
+    const activeAbsent = (raw.agents || []).filter(agent => agent?.parent && agent.active === true && !nodes.has(agent.id)).map(agent => agent.id);
+    check('every active executor remains on the canvas',activeAbsent.length === 0,activeAbsent.join(', '));
+    check('the whole staff roster is on the canvas', absent.length === 0,
       `missing: ${absent.slice(0, 5).join(', ') || 'none'}`);
     check('a connector never invents an endpoint',
       connectors === hangable.length && connectors > 0, `${connectors} connectors`);
@@ -478,7 +470,7 @@ function verifyCommsFeed(html, raw, data, prefix) {
     check(`${prefix} the event filter offers every kind in the feed (${lang})`,
       kinds.length > 0 && missingKinds.length === 0, missingKinds.join(', ') || `${kinds.length} kind(s)`);
   }
-  const expectedEndpoints = [...new Set(feed.flatMap(({row}) => [canonicalEndpoint(raw, row.from), canonicalEndpoint(raw, row.to)])
+  const expectedEndpoints = [...new Set(feed.flatMap(({row}) => [canonicalEndpoint(raw, row.from_id || row.from), canonicalEndpoint(raw, row.to_id || row.to)])
     .filter(Boolean))].sort();
   const renderedEndpoints = [...new Set(selectOptions(markup, 'agent').map(([value]) => value).filter(Boolean))].sort();
   check(`${prefix} the agent filter lists one option per participant`,
@@ -586,6 +578,49 @@ verifyCounters(demoHtml, demoData(), demoData(), 'demo');
 verifyTasks(demoHtml, demoData(), 'demo');
 verifyCommsFeed(demoHtml, demoData(), demoData(), 'demo');
 
+// Fixed semantic probes run even when an authenticated snapshot is unavailable.
+heading('Department ownership, task identity, and transient signals');
+{
+  const data = demoData();
+  const now = new Date().toISOString();
+  data.agents = [
+    {id:'profile:default',profile:'default',name:'Lead',kind:'profile',status:'idle'},
+    {id:'profile:a',profile:'a',name:'A',kind:'profile',parent:'profile:default',state:'blocked',status:'idle',current_task:null},
+    {id:'profile:b',profile:'b',name:'B',kind:'profile',parent:'profile:default',state:'working',status:'working',current_task:{id:'board:active',board:'board',title:'Correct task',status:'running'}},
+    {id:'pi_job:open',name:'Open job',kind:'pi_job',parent:'profile:b',status:'running',active:true},
+    {id:'pi_job:old',name:'Old job',kind:'pi_job',parent:'profile:a',status:'completed',active:false,current_task:null,bound_task:{id:'board:done',board:'board',title:'Archived binding',status:'done'}},
+    {id:'subagent:nested',name:'Nested',kind:'subagent',parent:'pi_job:open',status:'running',active:true},
+  ];
+  data.tasks=[{id:'board:blocked',board:'board',assignee:'a',status:'blocked',title:'Must not become current'}, {id:'board:active',board:'board',assignee:'b',status:'running',title:'Correct task'}];
+  data.piAgents=[];data.piLinks=[];data.links=[];data.pi_jobs=[];data.events=[];data.communications=[];
+  data.edges=[
+    {from:'profile:b',to:'pi_job:open',kind:'delegate',active:true,at:now},
+    {from:'pi_job:open',to:'subagent:nested',kind:'delegate',active:true,at:now},
+    {from:'profile:b',to:'profile:a',kind:'handoff',active:false,at:new Date(Date.now()-3600000).toISOString()},
+    {from:'profile:ghost',to:'profile:a',kind:'delegate',active:true,at:now},
+    {from:'profile:a',to:'profile:a',kind:'message',active:true,at:now},
+    {from:'profile:a',to:'profile:b',kind:'message',active:true,at:new Date(Date.now()+3600000).toISOString()},
+  ];
+  const ctx=context(data,'en');
+  const html=renderGraph(ctx);
+  const nodes=canvasNodes(html);
+  check('default canvas includes staff, working jobs and nested executors',nodes.size===5 && nodes.has('subagent:nested') && !nodes.has('pi_job:old'));
+  check('unknown sender never creates an employee',!html.includes('profile:ghost'));
+  const taskA=/<article[^>]*data-graph-node-id="profile:a"[\s\S]*?<\/article>/.exec(html)?.[0] || '';
+  check('explicit null current_task overrides blocked-card fallback',taskA.includes('No active assignment') && !taskA.includes('data-graph-task'));
+  check('exact current task is clickable on its actual owner',/data-graph-task="board:active"/.test(html));
+  check('a real recorded handoff is drawn as a dependency',html.includes('data-graph-link="dependency" data-graph-from="profile:b" data-graph-to="profile:a"'));
+  check('only the two timely directed transfers animate',(html.match(/data-flow-edge=/g)||[]).length===2);
+  check('a parent reporting line never moves',!/<path class="hier-line is-live/.test(html));
+  check('transfers have a finite animation',!html.includes('repeatCount="indefinite"'));
+  ctx.filters('graph').showHistory=true;
+  const history=renderGraph(ctx);
+  check('completed executors remain explicitly accessible',canvasNodes(history).has('pi_job:old') && canvasNodes(history).size===6);
+  check('completed executor retains its proven task history',history.includes('data-graph-task="board:done"'));
+  const base=treeWorld(data.agents), changed=treeWorld(data.agents.map(agent=>({...agent,status:'working',active:true})));
+  check('node geometry is independent of observed activity',JSON.stringify([...base.coords])===JSON.stringify([...changed.coords]));
+}
+
 // --- live snapshot ------------------------------------------------------------
 
 if (!existsSync(snapshotPath)) {
@@ -685,13 +720,15 @@ if (!existsSync(snapshotPath)) {
     rawFilterLabels.length ? rawFilterLabels.slice(0, 3).join(' | ') : `only the "All" option (${filterLabels.length})`);
   const records = [...(raw.agents || []), ...(raw.runs || [])];
   const resolves = (event, side) => {
-    const id = side === 'from' ? event.from : event.to;
+    const typed = event[`${side}_id`];
+    if (typeof typed === 'string' && typed.startsWith('pi_job:')) return true;
+    const id = typed || (side === 'from' ? event.from : event.to);
     const name = side === 'from' ? event.fromName : event.toName;
     return Boolean(name) || (id != null && records.some(agent =>
       agent.id === id || agent.name === id || agent.profile === id));
   };
-  const endpointOf = (event, side) => side === 'from' ? event.from : event.to;
-  const otherOf = (event, side) => side === 'from' ? event.to : event.from;
+  const endpointOf = (event, side) => event[`${side}_id`] || event[side];
+  const otherOf = (event, side) => endpointOf(event,side === 'from' ? 'to' : 'from');
   // An endpoint that is simply absent reads as "Unassigned"; an endpoint whose record
   // has been dropped reads as the kind of thing its identifier names.
   const partyLabels = {
@@ -705,6 +742,8 @@ if (!existsSync(snapshotPath)) {
   check('a missing endpoint is labelled, not blank', unassigned === expectedUnassigned,
     `${unassigned} of ${expectedUnassigned}`);
   const routesRu = routeOf(liveHtml['communications.ru'] || '');
+  const typedJobs = [...new Set(communication.flatMap(event => [event.from_id,event.to_id]).filter(id => typeof id === 'string' && id.startsWith('pi_job:')))];
+  check('typed Pi participants retain their exact job identity in both locales',typedJobs.every(id => routes.some(route => routeSideNames(route).includes(`Pi job ${id.slice(7)}`)) && routesRu.some(route => routeSideNames(route).includes(`Задание Pi ${id.slice(7)}`))),typedJobs.join(', '));
   check('a missing endpoint is labelled (ru)',
     routesRu.filter(route => route.includes('Не назначено')).length === expectedUnassigned);
   const orphanPrefixes = [...new Set(communication.flatMap((event) => ['from', 'to']
@@ -745,41 +784,29 @@ if (!existsSync(snapshotPath)) {
     check(`${field} places cards without overlapping them`, clashes.length === 0, clashes.slice(0, 4).join(', '));
   }
 
-  heading('The tree spends page length, never width');
+  heading('Department geometry remains readable and scrollable');
   {
-    // The shape of the world decides the scale a stage can hold. Width is the axis nobody can
-    // scroll to reach, so a roster that grows sideways instead of downward is fitted below the
-    // size where a card name is readable. 2 576 is the tallest card the stage allows (STAGE.max
-    // minus its padding), and the graph is never given a stage wider than this in the webui.
-    const STAGE_MAX = 2600, STAGE_PAD = 24, STAGE_WIDTH = 900, LEGIBLE = 0.62;
-    const shown = (data.agents || []).filter(agent => agent && agent.id);
+    const shown = (data.agents || []).filter(agent => agent?.id);
     const world = treeWorld(shown);
-    if (!world) {
-      notes.push('tree layout: no parentage on the wire for this snapshot');
-    } else {
-      // The stage scales the world by what both axes allow, exactly as fit() does, so the check
-      // measures the scale a reader actually gets rather than one axis in isolation. A world a
-      // little taller than the tallest stage is not a defect — the stage shrinks it by a hair and
-      // draws a wider tree larger — but a world that forces the picture under the size where a
-      // 12px card name stops being readable is.
-      const room = (STAGE_MAX - STAGE_PAD) / world.height;
-      const zoom = Math.min(1, STAGE_WIDTH / world.width, room);
-      check('a tree never needs shrinking past the point where a card is readable',
-        zoom >= LEGIBLE, `world ${world.width}x${world.height}, scale ${zoom.toFixed(2)}`);
-      check('a tree is not taller than the tallest stage at a readable scale',
-        room >= LEGIBLE, `world ${world.height}px, height scale ${room.toFixed(2)}`);
-      check('a tree fills the stage it was given', world.width >= STAGE_WIDTH * LEGIBLE * 1.4,
-        `world ${world.width}px against a ${STAGE_WIDTH}px stage`);
+    if (world) {
+      const zoom = Math.min(1,900 / world.width);
+      check('department width fits a readable 900px viewport',zoom >= .85,`${world.width}px, zoom ${zoom}`);
+      check('every inventory node has finite coordinates',shown.every(agent => Number.isFinite(world.coords.get(agent.id)?.x) && Number.isFinite(world.coords.get(agent.id)?.y)));
+      const overlaps = [];
+      shown.forEach((a,i) => shown.slice(i+1).forEach(b => {
+        const p = world.coords.get(a.id), q = world.coords.get(b.id);
+        const ah = a.kind === 'profile' ? 176 : 132, bh = b.kind === 'profile' ? 176 : 132;
+        if (Math.abs(p.x-q.x) < 246 && Math.abs(p.y-q.y)*2 < ah+bh) overlaps.push(`${a.id}/${b.id}`);
+      }));
+      check('actual department rectangles never overlap',overlaps.length === 0,overlaps.slice(0,4).join(', '));
+      const changed = treeWorld(shown.map(agent => ({...agent,status:'working',active:true})));
+      check('activity updates preserve node positions',JSON.stringify([...world.coords]) === JSON.stringify([...changed.coords]));
     }
-    // A band longer than the row budget splits sideways rather than stretching down the page.
-    const band = (count) => treeWorld(Array.from({length: count}, (_, index) => ({
-      id: `p${index}`, kind: 'profile', name: `P${index}`,
-      parent: index ? 'p0' : null, status: 'idle',
-    })));
-    const packed = band(16), split = band(40);
-    check('a long band grows wide instead of taller',
-      split.width > packed.width && split.height <= 2600 - 24,
-      `16 agents ${packed.width}x${packed.height}, 40 agents ${split.width}x${split.height}`);
+    const band = count => treeWorld(Array.from({length:count},(_,i) => ({id:i ? `profile:p${i}` : 'profile:default',profile:i ? `p${i}` : 'default',kind:'profile',name:`P${i}`,parent:i ? 'profile:default' : null,status:'idle'})));
+    const small=band(16), large=band(40);
+    check('large staff lists spend page height without shrinking type',large.width === small.width && large.height > small.height,`${small.width}x${small.height} -> ${large.width}x${large.height}`);
+    const source=readFileSync(new URL('graph.js',web),'utf8');
+    check('department fit does not cap its height then shrink all text',/const room = model.hierarchy \? Infinity/.test(source) && /model.hierarchy \? Infinity : STAGE.max/.test(source));
   }
 
   heading('A connecting line ends in the gutter, never under a card');
@@ -797,7 +824,7 @@ if (!existsSync(snapshotPath)) {
     } else {
       const population = new Set(shown.map(agent => agent.id));
       const core = shown[0]?.id;
-      const boxOf = id => cardBox(id === core, Boolean(world.folded?.has(id)));
+      const boxOf = id => ({w:246,h:world.folded?.has(id) ? 132 : 176});
       const rects = shown.map(agent => {
         const point = world.coords.get(agent.id);
         const box = boxOf(agent.id);

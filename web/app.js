@@ -1,7 +1,8 @@
 import { avatar, esc, icon, relTime, safeHref, statusChip } from './ui.js';
 import { bindGraph, renderGraph } from './graph.js';
 import { bindView, invalidateInspector, openTask, renderView } from './views.js';
-import { emptyData, isAccessDenied, readHistory, readLive, readTaskDetail, readTaskHistory, sidecarError, webuiReturnHref } from './live.js';
+import { emptyData, isAccessDenied, readEmployee, readHistory, readLive, readTaskDetail, readTaskHistory, sidecarError, webuiReturnHref } from './live.js';
+import { showEmployeeWork } from './employee.js';
 
 const pages = {
   team: ['IT department', 'ИТ-департамент', '', ''],
@@ -110,6 +111,14 @@ const ctx = {
     return result;
   },
   openTask: (board, id, task) => openTask(ctx, board, id, task),
+  enrichEmployee(dialog, agent) {
+    const epoch = state.epoch;
+    if (!state.data.access || state.failure) return;
+    return showEmployeeWork(ctx, dialog, agent, name => readEmployee(name).catch(error => {
+      handleAccessDenial(error, epoch);
+      throw error;
+    }));
+  },
   async taskHistory(board, id, cursor) {
     if (state.demo) return {entries: []};
     if (!state.data.access || state.failure) throw new Error('Task history unavailable');
