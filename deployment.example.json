@@ -1,0 +1,26 @@
+{
+  "id": "hermes-command-center",
+  "systemd": true,
+  "files": [
+    "sidecar/activity.py",
+    "sidecar/comms.py",
+    "sidecar/history.py",
+    "sidecar/kanban.py",
+    "sidecar/pi_direct.py",
+    "sidecar/pi_integration.py",
+    "sidecar/pi_roles.py",
+    "sidecar/pi_web_activity.py",
+    "sidecar/safe_text.py",
+    "sidecar/server.py",
+    "sidecar/taskhistory.py",
+    "sidecar/team.py",
+    "sidecar/telemetry.py",
+    "sidecar/topology.py"
+  ],
+  "unit_format": 3,
+  "python": "/usr/bin/python3",
+  "unit_path": "/home/USER/.config/systemd/user/hermes-command-center.service",
+  "hermes_home": null,
+  "vllm_origin": "http://VLLM-HOST:8000",
+  "gpu_ssh_user": "SSH-USER"
+}

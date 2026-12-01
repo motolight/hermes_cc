@@ -1,0 +1,1043 @@
+#!/usr/bin/env node
+// Harness for the Command Center web modules: renders every tab through the
+// extension's own code with a browser-free context, in both locales, over the
+// shipped demo fixture and over a captured live snapshot.
+//
+//   node tests/verify-live-snapshot.mjs [path/to/snapshot.json]
+//
+// The live snapshot is a machine-local capture of the authenticated sidecar and
+// is deliberately not committed; its checks are skipped when the file is absent.
+// Default path: $HCC_SNAPSHOT or /home/hermes/snapshot.live.json.
+
+import {existsSync, readFileSync} from 'node:fs';
+
+const web = new URL('../web/', import.meta.url);
+const snapshotPath = process.argv[2] || process.env.HCC_SNAPSHOT || '/home/hermes/snapshot.live.json';
+
+// The modules read the page location at import time and the motion preference
+// while laying out the topology, so those globals come first.
+globalThis.document = {baseURI: 'http://127.0.0.1:8787/extensions/hermes-command-center/index.html'};
+globalThis.matchMedia = () => ({matches: false, addEventListener() {}, removeEventListener() {}});
+
+const {icon, esc, avatar, relTime, statusChip, safeHref} = await import(new URL('ui.js', web));
+const {renderView} = await import(new URL('views.js', web));
+const {renderGraph, placeAgents, renderTaskHistory, taskHistoryKey, treeWorld, cardBox, edgeEnds} = await import(new URL('graph.js', web));
+const {readLive} = await import(new URL('live.js', web));
+const {demoData} = await import(new URL('demo.js', web));
+
+const viewNames = ['team', 'communications', 'missions', 'usage', 'infrastructure'];
+const profilePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const openJobStatuses = ['queued', 'running', 'dispatched', 'dispatching'];
+const communicationKinds = ['message', 'delegation', 'delegate', 'handoff', 'result', 'error', 'feedback', 'wake'];
+let checks = 0;
+const failures = [];
+const notes = [];
+
+function check(name, ok, detail = '') {
+  checks += 1;
+  if (!ok) failures.push(detail ? `${name} — ${detail}` : name);
+}
+function heading(title) {
+  process.stdout.write(`\n${title}\n${'-'.repeat(title.length)}\n`);
+}
+
+function context(data, lang, {demo = false, teamScope = null} = {}) {
+  const filters = teamScope ? {team: {teamScope}} : {};
+  const t = (en, ru) => lang === 'ru' ? ru : en;
+  const fmt = (value, options) => typeof value === 'number' && Number.isFinite(value)
+    ? new Intl.NumberFormat(lang, options).format(value)
+    : '—';
+  return {
+    root: {querySelector: () => null, querySelectorAll: () => [], activeElement: null},
+    t, esc, fmt, icon, avatar, safeHref,
+    detail: () => null,
+    data, demo, loading: false,
+    filters: (view) => (filters[view] ||= {}),
+    status: (value) => statusChip(value, t),
+    rel: (stamp) => relTime(stamp, lang),
+    navigate() {}, update() {},
+    loadHistory: async () => null,
+    taskDetail: async () => { throw new Error('Task detail is unavailable in the harness'); },
+  };
+}
+
+// Every rendered tab must stay free of leaked object coercions and blank fields —
+// but a snapshot can carry one of these literals as data, which is exactly what
+// happened when a Kanban comment quoted a report containing "[object Object]". To
+// tell the two apart, every page renders twice: over the data as it arrives, and
+// over a copy where the long text fields that contain a literal are masked. Enum
+// values, identifiers and short labels keep their content, so the masked pass takes
+// the same branches and only literals the renderer produced itself survive it.
+const leakLiterals = ['[object Object]', 'undefined', 'NaN'];
+const maskedFrom = 32;
+const leakPattern = (literal) => new RegExp(literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+const carriesLiteral = (value) => leakLiterals.some(literal => value.includes(literal));
+
+function maskLeakText(value, cache = new Map()) {
+  if (typeof value === 'string') {
+    return value.length > maskedFrom && carriesLiteral(value) ? '~ masked snapshot text ~' : value;
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (cache.has(value)) return cache.get(value);
+  if (Array.isArray(value)) {
+    const list = [];
+    cache.set(value, list);
+    for (const item of value) list.push(maskLeakText(item, cache));
+    return list;
+  }
+  const copy = {};
+  cache.set(value, copy);
+  for (const [key, item] of Object.entries(value)) copy[key] = maskLeakText(item, cache);
+  return copy;
+}
+
+// Where the data itself carries a literal, so a passing run can say what it forgave.
+function literalPaths(value, path = '$', found = []) {
+  if (found.length >= 3) return found;
+  if (typeof value === 'string') {
+    if (carriesLiteral(value)) found.push(path);
+  } else if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      literalPaths(item, Array.isArray(value) ? `${path}[${key}]` : `${path}.${key}`, found);
+    }
+  }
+  return found;
+}
+
+const countMatches = (markup, literal) => (markup.match(leakPattern(literal)) || []).length;
+const snippet = (markup, at) => markup.slice(Math.max(0, at - 90), at + 26).replace(/\s+/g, ' ');
+
+function renderAll(label, data, isDemo) {
+  const html = {};
+  const masked = maskLeakText(data);
+  const forgiven = new Map();
+  for (const lang of ['en', 'ru']) {
+    for (const [name, render] of [...viewNames.map((view) => [view, (ctx) => renderView(view, ctx)]),
+      ['graph', renderGraph]]) {
+      let markup = '';
+      let fromCode = '';
+      try {
+        markup = render(context(data, lang, {demo: isDemo}));
+        fromCode = render(context(masked, lang, {demo: isDemo}));
+      } catch (error) {
+        check(`${label}/${name} (${lang}) renders`, false, error.message);
+        continue;
+      }
+      html[`${name}.${lang}`] = markup;
+      check(`${label}/${name} (${lang}) renders`, markup.length > 0);
+      const offenders = leakLiterals.map((literal) => {
+        const produced = countMatches(fromCode, literal);
+        if (produced) {
+          return `${literal} x${produced} from the renderer: …${snippet(fromCode, fromCode.indexOf(literal))}…`;
+        }
+        const total = countMatches(markup, literal);
+        if (total) forgiven.set(name, (forgiven.get(name) || 0) + total);
+        return '';
+      }).filter(Boolean);
+      check(`${label}/${name} (${lang}) has no leaked values`, offenders.length === 0, offenders.join(' | '));
+    }
+  }
+  const sources = literalPaths(data);
+  for (const [page, total] of forgiven) {
+    notes.push(`${label}/${page}: ${total} leak literal(s) come from snapshot text`
+      + `${sources.length ? ` at ${sources.join(', ')}` : ''} — data, not coercion`);
+  }
+  return html;
+}
+
+function channelOf(event) {
+  return event.channel ||
+    (event.from && event.to && communicationKinds.includes(event.kind) && (event.body || event.detail)
+      ? 'communication' : 'technical');
+}
+
+// The topology the snapshot justifies, computed here from raw JSON so the
+// rendered graph is measured against the data rather than against itself.
+function expectedProfileLinks(raw) {
+  const cards = new Map((raw.tasks || []).map(task => [task.id, task]));
+  const jobs = new Map((raw.pi_jobs || []).map(job => [job.job_id, job]));
+  const endpoint = (value) => {
+    const [prefix, ...rest] = String(value || '').split(':');
+    const tail = rest.join(':');
+    const profile = (name) => profilePattern.test(name || '') ? `profile:${name}` : null;
+    if (!tail) return profile(value);
+    if (prefix === 'profile') return profile(tail);
+    if (prefix === 'card') return profile(cards.get(tail)?.assignee);
+    if (prefix === 'pi_job') return profile(jobs.get(tail)?.profile);
+    return null;
+  };
+  const links = new Map();
+  for (const edge of raw.edges || []) {
+    const from = endpoint(edge.from);
+    const to = endpoint(edge.to);
+    if (!from || !to || from === to) continue;
+    const kind = {delegate: 'delegation', handoff: 'dependency', dm: 'message', pi_job: 'observed'}[edge.type] || 'observed';
+    links.set(`${from}>${to}`, kind);
+  }
+  return links;
+}
+
+function openJobsByProfile(raw) {
+  const counts = new Map();
+  for (const job of raw.pi_jobs || []) {
+    if (!profilePattern.test(job.profile || '')) continue;
+    if (!(job.open ?? openJobStatuses.includes(job.status))) continue;
+    counts.set(job.profile, (counts.get(job.profile) || 0) + 1);
+  }
+  return counts;
+}
+
+// A wake-up reaches an employee either by name or, when it was delivered to a Pi job,
+// through that job's profile. The expectation is built the same way the line is: from the
+// record, the roster, and the job the body names.
+function wakeLines(raw) {
+  const jobs = new Map((raw.pi_jobs || []).map(job => [job.job_id, job]));
+  const ids = new Set([...(raw.agents || []), ...(raw.piAgents || [])].map(agent => agent.id));
+  const bridge = (raw.piAgents || []).find(agent => agent.kind === 'pi-runtime')?.id || null;
+  const anchor = value => (ids.has(value) ? value
+    : (value === 'pi' || String(value).startsWith('pi:') ? bridge
+      : (ids.has(`profile:${value}`) ? `profile:${value}` : null)));
+  const lines = [];
+  for (const record of [...(raw.events || []), ...(raw.communications || [])]) {
+    if (!record || record.kind !== 'wake') continue;
+    const jobId = ((/\bpb-[\w-]{4,}\b/).exec(String(record.body || '')) || [])[1];
+    const job = jobId ? jobs.get(jobId) : null;
+    const from = anchor(record.from);
+    const to = anchor(record.to) || (job ? `profile:${job.profile}` : null);
+    if (from && to && ids.has(to) && from !== to) lines.push({from, to, jobId});
+  }
+  return lines;
+}
+
+function verifyGraph(graphHtml, raw) {
+  // Edge markup nests: each line is a group holding its tooltip, an invisible hit band
+  // and the visible stroke.
+  const edgesGroup = /<g class="hcc-edges">([\s\S]*?)<\/g>\s*<g class="hcc-edge-tallies">/.exec(graphHtml);
+  const drawn = edgesGroup ? [...edgesGroup[1].matchAll(/class="kind-([a-z_]+)"/g)].map(match => match[1]) : [];
+  const titled = edgesGroup ? [...edgesGroup[1].matchAll(/<title>/g)].length : -1;
+  check('edges are drawn', Boolean(edgesGroup), edgesGroup ? 'group found' : 'no edge group');
+  check('every drawn line explains itself', titled === drawn.length,
+    `${drawn.length} lines, ${titled} tooltips`);
+  const links = expectedProfileLinks(raw);
+  check('employee links reach the topology',
+    drawn.length >= links.size + (raw.piLinks || []).length,
+    `${drawn.length} paths for ${links.size} employee links and ${(raw.piLinks || []).length} Pi links`);
+  for (const kind of new Set(links.values())) {
+    check(`edge kind ${kind} is drawn`, drawn.includes(kind), drawn.join(','));
+  }
+  // A Pi link is only drawable when both of its ends are on the canvas. The sidecar does emit
+  // links from a runtime that is not itself a node (`pi:runtime` running a session), and a line
+  // from nowhere is not a missing edge — it is a line nobody could draw. So the kinds that have
+  // nowhere to start are reported as skipped instead of failing the run.
+  const piLinks = raw.piLinks || [];
+  const drawnPiLinks = new Set(piLinks.map(link => link.kind));
+  // A team that wakes each other up has to look awake: the wake-ups the snapshot carries
+  // must reach the topology and be named in the legend, or the graph reads as idling.
+  const wakes = wakeLines(raw);
+  // Only a line whose two nodes are actually on the canvas can be required: the map shows
+  // a limited number of nodes, and a truncated one is not a missing edge.
+  const nodes = new Set([...graphHtml.matchAll(/class="hcc-node[^"]*"[^>]*?data-graph-agent="([^"]+)"/g)].map(m => m[1]));
+  for (const kind of drawnPiLinks) {
+    const anchored = piLinks.filter(link => link.kind === kind
+      && nodes.has(link.from) && nodes.has(link.to));
+    if (!anchored.length) {
+      notes.push(`Pi link kind ${kind}: every one of its ${
+        piLinks.filter(link => link.kind === kind).length} links starts or ends outside the map`);
+      continue;
+    }
+    check(`Pi link kind ${kind} is still drawn`, drawn.includes(kind), drawn.join(','));
+  }
+  const drawable = wakes.filter(wake => nodes.has(wake.from) && nodes.has(wake.to));
+  if (drawable.length) {
+    check('wake-ups reach the topology', drawn.includes('wake'),
+      `${drawable.length} wake-ups between drawn nodes on the wire, drawn: ${drawn.join(',')}`);
+    if (graphHtml.includes('hcc-legend')) {
+      check('wake-ups are in the legend', /class="kind-wake"><i>/.test(graphHtml), 'legend entry');
+    }
+  }
+  const openJobs = openJobsByProfile(raw);
+  const badge = /class="node-pi[^"]*"[^>]*>[^<]*<svg/.test(graphHtml);
+  check('open Pi jobs badge matches the jobs on the wire', badge === (openJobs.size > 0),
+    `badge ${badge}, profiles with open jobs ${[...openJobs.keys()]}`);
+  check('node coordinates stay finite', !/left:NaN|top:NaN/.test(graphHtml));
+  // Direction is a property of the picture, not of the reader's memory: a line states at its
+  // target end which way the relation runs, and the marker it names has to exist in the drawing.
+  const arrows = edgesGroup
+    ? [...edgesGroup[1].matchAll(/class="kind-([a-z_]+)" marker-end="url\(#(hcc-arrow-[a-z_]+)\)"/g)] : [];
+  const defined = new Set([...graphHtml.matchAll(/<marker id="(hcc-arrow-[a-z_]+)"/g)].map(m => m[1]));
+  check('every line states its direction', edgesGroup ? arrows.length === drawn.length : true,
+    `${arrows.length} arrowheads for ${drawn.length} lines`);
+  check('every arrowhead is actually drawn', arrows.every(([, , id]) => defined.has(id)),
+    [...new Set(arrows.map(m => m[2]).filter(id => !defined.has(id)))].join(', '));
+  // A new kind of line has to be given a colour for its arrowhead; this fails loudly so the
+  // legend, the stroke and the arrow cannot drift into three different stories.
+  const unnamed = [...new Set(arrows.filter(([, kind, id]) => id !== `hcc-arrow-${kind}`).map(m => m[1]))];
+  check('every kind of line names its own arrowhead', unnamed.length === 0, unnamed.join(', '));
+  // Only what the snapshot still marks as active may move, so every line must be classed one way
+  // or the other, and a packet may only travel a line that is really drawn.
+  const states = edgesGroup ? [...edgesGroup[1].matchAll(/class="hcc-edge (is-live|is-past)"/g)].map(m => m[1]) : [];
+  check('every line is either live or archived', edgesGroup ? states.length === drawn.length : true,
+    `${states.length} states for ${drawn.length} lines`);
+  const drawnPaths = new Set([...(edgesGroup?.[1] || '').matchAll(/<path d="(M[^"]*)"/g)].map(m => m[1]));
+  const travelled = [...graphHtml.matchAll(/data-flow-edge="\d+"[^>]*><animate[^>]*\/><animateMotion path="(M[^"]*)"/g)].map(m => m[1]);
+  check('a travelling packet follows a line that is really drawn',
+    travelled.every(path => drawnPaths.has(path)), `${travelled.length} packets`);
+  // Every node on the topology must be grounded in the snapshot. The inventory
+  // grounds its own members; an edge endpoint grounds exactly one node — the
+  // profile the graph grows to carry that edge (a delegation from "user" earns a
+  // `profile:user` node, because the edge itself is the evidence). A name that
+  // appears in neither the inventory nor any raw endpoint stays an invention. Pi
+  // route nodes are snapshot-sourced too, so they count as grounded.
+  const attrValue = (value) => value.replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
+  const grounded = new Set([...(raw.agents || []), ...(raw.piAgents || [])].map(agent => agent.id));
+  for (const route of [raw.recentPi, raw.recentPiDelegation]) {
+    for (const node of route?.nodes || []) if (node?.id) grounded.add(node.id);
+  }
+  const evidenced = [...(raw.employees || []), ...(raw.agents || []), ...(raw.tasks || []),
+    ...(raw.pi_jobs || []), ...(raw.stalls || [])]
+    .flatMap(item => typeof item === 'string' ? [item] : [item?.profile, item?.assignee, item?.name]);
+  for (const name of evidenced) {
+    if (typeof name === 'string' && profilePattern.test(name)) grounded.add(`profile:${name}`);
+  }
+  for (const edge of raw.edges || []) {
+    for (const value of [edge?.from, edge?.to]) {
+      if (typeof value !== 'string' || !value) continue;
+      const [prefix, ...rest] = value.split(':');
+      const tail = rest.join(':');
+      // A bare name is already a profile; a typed endpoint earns a node only
+      // through what it resolves to, and that resolution is inventory evidence.
+      const name = tail ? (prefix === 'profile' ? tail : null) : value;
+      if (name && profilePattern.test(name)) grounded.add(`profile:${name}`);
+    }
+  }
+  const kindOf = new Map([...graphHtml.matchAll(/data-graph-agent="([^"]*)"[^>]*data-graph-node-kind="([^"]*)"/g)]
+    .map(match => [attrValue(match[1]), attrValue(match[2])]));
+  const drawnIds = [...new Set([...graphHtml.matchAll(/data-graph-agent="([^"]*)"/g)].map(match => attrValue(match[1])))];
+  const invented = drawnIds.filter(id => !grounded.has(id))
+    .map(id => `${id}${kindOf.has(id) ? ` (kind ${kindOf.get(id)})` : ''}`);
+  check('no unresolved endpoint is invented', drawnIds.length > 0 && invented.length === 0,
+    drawnIds.length ? `invented node(s): ${invented.slice(0, 5).join(', ') || 'none'}` : 'no nodes rendered');
+
+  // A snapshot that carries a parent chain is drawn as a tree, and the tree is the reason
+  // the whole roster shows: an idle member is still part of the structure, so it must be on
+  // the canvas and hanging off its parent, not filtered out for being busy or not.
+  const parented = (raw.agents || []).filter(agent => agent?.id && agent.parent);
+  const connectorGroup = /<g class="hcc-hierarchy">([\s\S]*?)<\/g>/.exec(graphHtml);
+  const connectors = connectorGroup
+    ? [...connectorGroup[1].matchAll(/class="hier-line[^"]*"/g)].length : 0;
+  if (parented.length) {
+    check('reporting connectors are drawn', Boolean(connectorGroup), 'hierarchy group');
+    const hangable = parented.filter(agent => nodes.has(agent.id) && nodes.has(agent.parent));
+    check('every parented member hangs off its drawn parent', connectors === hangable.length,
+      `${connectors} connectors for ${hangable.length} parented members on the canvas`);
+    const absent = (raw.agents || []).filter(agent => agent?.id && !nodes.has(agent.id))
+      .map(agent => agent.id);
+    check('the whole roster is on the canvas', absent.length === 0,
+      `missing: ${absent.slice(0, 5).join(', ') || 'none'}`);
+    check('a connector never invents an endpoint',
+      connectors === hangable.length && connectors > 0, `${connectors} connectors`);
+  } else {
+    check('without parentage the map stays free-form', !connectorGroup,
+      'hierarchy group drawn over a parentless snapshot');
+  }
+}
+
+// --- shared oracles -----------------------------------------------------------
+
+// "Active executors" counts the records that execute work and report it live: an
+// employee profile's v2 `state` is the authority, and the older status vocabulary is
+// the fallback for records without one. The Pi bridge — published as `pi-runtime`, or
+// `pi` under the older spelling — carries work rather than doing it, and a Pi role is
+// inventory until something is dispatched from it.
+const liveStatuses = new Set(['running', 'active', 'busy', 'in_progress', 'working', 'generating', 'tool']);
+const waitingStatuses = new Set(['waiting', 'queued', 'pending', 'blocked', 'stalled']);
+const v2Groups = {working: 'active', waiting_pi: 'waiting', blocked: 'issues', stalled: 'issues', idle: 'idle'};
+
+function isActiveExecutor(agent) {
+  if (agent.kind === 'pi-runtime' || agent.kind === 'pi') return false;
+  const group = v2Groups[String(agent.state || '').toLowerCase()] || '';
+  return group ? group === 'active' : liveStatuses.has(agent.status);
+}
+
+function expectedActiveNames(data) {
+  return [...(data.agents || []), ...(data.piAgents || [])]
+    .filter(agent => agent.kind === 'profile'
+      || (agent.active ?? (liveStatuses.has(agent.status) || waitingStatuses.has(agent.status))))
+    .filter(isActiveExecutor)
+    .map(agent => agent.name || agent.id);
+}
+
+const activeRows = (markup) => [...markup.matchAll(/<span class="hv-agent-title"><strong>([^<]*)<\/strong>/g)]
+  .map(match => match[1]);
+
+// The chip and the list it summarizes must agree with each other and with the data.
+function verifyCounters(html, oracleData, renderData, prefix) {
+  const expected = expectedActiveNames(oracleData);
+  const rows = activeRows(renderView('team', context(renderData, 'en', {teamScope: 'active'})));
+  for (const [lang, name] of [['en', 'Active executors'], ['ru', 'Активные исполнители']]) {
+    const counter = html[`team.${lang}`]?.match(new RegExp(`<span>${name}</span><strong>(\\d+)<\/strong>`));
+    check(`${prefix} counters follow agent state (${lang})`, counter?.[1] === String(expected.length),
+      `expected ${expected.length} [${expected.join(', ')}], got ${counter?.[1] ?? 'no chip'}`);
+  }
+  check(`${prefix} the active scope lists exactly those executors`,
+    rows.length === expected.length && rows.every(row => expected.includes(row)),
+    `expected [${expected.join(', ')}], rendered [${rows.join(', ')}]`);
+}
+
+const stripTags = (value) => String(value ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+const plain = (markup) => String(markup).replace(/<[^>]*>/g, '')
+  .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>').replace(/&#39;/g, "'");
+const declaredDeps = (task) => {
+  const value = task.dependsOn;
+  if (Array.isArray(value)) return value.length;
+  if (value && typeof value === 'object') return (value.items || value.tasks || value.blockedBy || []).length;
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+};
+
+// --- communications: the message feed ---------------------------------------
+
+// The message feed is the union of two collector streams, and the expectation here is
+// built from both raw collections: `events` carries what the sessions and the Pi bridge
+// reported, `communications` carries the conversation read off the Kanban boards — board
+// comments and wake-ups. A feed that reads only one of the two streams comes up short
+// against this count; it is never told what the render produced.
+function feedOf(raw, channel = 'communication') {
+  const rows = [];
+  const ids = new Set();
+  for (const [source, items] of [['events', raw.events], ['communications', raw.communications]]) {
+    for (const row of items || []) {
+      if (channelOf(row) !== channel) continue;
+      const id = typeof row.id === 'string' && row.id ? row.id : null;
+      if (id) {
+        if (ids.has(id)) continue;
+        ids.add(id);
+      }
+      rows.push({row, source});
+    }
+  }
+  return rows;
+}
+
+const commsKindLabels = {
+  message: ['Message', 'Сообщение'], wake: ['Wake-up', 'Пробуждение'],
+  delegation: ['Delegation', 'Делегирование'], delegate: ['Delegate', 'Делегирование'],
+  handoff: ['Handoff', 'Передача задачи'], result: ['Result', 'Результат'],
+  feedback: ['Feedback', 'Обратная связь'], error: ['Error', 'Ошибка'],
+  approval: ['Approval', 'Согласование'],
+};
+
+const selectOptions = (markup, key) => {
+  const select = markup.match(new RegExp(`<select id="hv-filter-${key}"[\\s\\S]*?<\\/select>`))?.[0] || '';
+  return [...select.matchAll(/<option value="([^"]*)"[^>]*>([^<]*)<\/option>/g)]
+    .map(([, value, label]) => [plain(value), plain(label)]);
+};
+
+const localDay = (value) => {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleDateString('en-CA') : '';
+};
+
+// One participant, one option: a board record names "pixel" where a session event names
+// "profile:pixel", and the participant filter must not grow one option per spelling.
+function canonicalEndpoint(raw, id) {
+  const value = id == null ? '' : String(id);
+  if (!value) return '';
+  const records = [...(raw.agents || []), ...(raw.runs || [])];
+  const hit = records.find(agent => agent.id === value) || records.find(agent => agent.name === value)
+    || records.find(agent => agent.profile === value);
+  if (hit && hit.id != null) return String(hit.id);
+  return value.includes(':') ? value : `profile:${value}`;
+}
+
+function verifyCommsFeed(html, raw, data, prefix) {
+  const feed = feedOf(raw);
+  const board = feed.filter(({source}) => source === 'communications');
+  const markup = html['communications.en'] || '';
+  const markupRu = html['communications.ru'] || '';
+  const rows = (page) => (page.match(/class="hv-event hv-tone-/g) || []).length;
+  const boardRows = (page) => (page.match(/data-hv-inspect="communications:\d+"/g) || []).length;
+  check(`${prefix} the feed is the union of both message sources`, rows(markup) === feed.length,
+    `${rows(markup)} row(s) for ${feed.length} record(s) out of ${(raw.events || []).length} events and `
+    + `${(raw.communications || []).length} board records`);
+  check(`${prefix} the board conversation reaches the feed`,
+    boardRows(markup) === board.length, `${boardRows(markup)} of ${board.length} board record(s)`);
+  const text = plain(markup);
+  const unread = board.map(({row}) => String(row.body || '').slice(0, 60)).filter(Boolean)
+    .filter(body => !text.includes(body));
+  check(`${prefix} every board record is readable in the feed`, unread.length === 0,
+    unread.slice(0, 2).join(' | ') || `${board.length} board record(s) quoted`);
+  for (const [lang, page] of [['en', markup], ['ru', markupRu]]) {
+    const kinds = [...new Set(feed.map(({row}) => row.kind).filter(Boolean))];
+    const offered = new Set(selectOptions(page, 'kind').map(([, label]) => label));
+    const missingKinds = kinds.filter((kind) => {
+      const name = commsKindLabels[kind];
+      return !(name ? offered.has(name[lang === 'ru' ? 1 : 0]) : offered.has(String(kind)));
+    });
+    check(`${prefix} the event filter offers every kind in the feed (${lang})`,
+      kinds.length > 0 && missingKinds.length === 0, missingKinds.join(', ') || `${kinds.length} kind(s)`);
+  }
+  const expectedEndpoints = [...new Set(feed.flatMap(({row}) => [canonicalEndpoint(raw, row.from), canonicalEndpoint(raw, row.to)])
+    .filter(Boolean))].sort();
+  const renderedEndpoints = [...new Set(selectOptions(markup, 'agent').map(([value]) => value).filter(Boolean))].sort();
+  check(`${prefix} the agent filter lists one option per participant`,
+    expectedEndpoints.length > 0 && renderedEndpoints.join('|') === expectedEndpoints.join('|'),
+    `only in data: ${expectedEndpoints.filter(value => !renderedEndpoints.includes(value)).slice(0, 3).join(', ')}`
+    + `; only on the page: ${renderedEndpoints.filter(value => !expectedEndpoints.includes(value)).slice(0, 3).join(', ')}`);
+  // The message feed is read as conversations: records of one thread stay together inside
+  // their day, under the task they belong to. Day and thread both matter — a feed grouped
+  // by thread alone, or left in plain chronological order, breaks this expectation.
+  const taskTitle = new Map((raw.tasks || []).map(task => [String(task.id), task.title]));
+  const groups = new Map();
+  for (const {row} of feed) {
+    const thread = String(row.thread || row.task || '');
+    if (!thread) continue;
+    const key = `${localDay(row.at)}\u0000${thread}`;
+    groups.set(key, (groups.get(key) || 0) + 1);
+  }
+  const expectedHeads = [...groups.entries()].filter(([, total]) => total > 1)
+    .map(([key, total]) => {
+      const thread = key.split('\u0000')[1];
+      return `${stripTags(plain(taskTitle.get(thread) ?? thread)) || thread} × ${total}`;
+    }).sort();
+  const headers = (page) => [...page.matchAll(/<h4 class="hv-thread"><span>([\s\S]*?)<\/span><small>(\d+)<\/small><\/h4>/g)]
+    .map(match => `${stripTags(plain(match[1]))} × ${match[2]}`).sort();
+  check(`${prefix} threaded records group under their task`,
+    headers(markup).join('|') === expectedHeads.join('|'),
+    `expected ${expectedHeads.length} header(s) [${expectedHeads.slice(0, 2).join(' | ')}], `
+    + `rendered ${headers(markup).length} [${headers(markup).slice(0, 2).join(' | ')}]`);
+  check(`${prefix} threaded records group under their task (ru)`,
+    headers(markupRu).join('|') === expectedHeads.join('|'), `rendered ${headers(markupRu).length}`);
+  // The union belongs to the message feed; the technical log keeps its own records.
+  const technicalExpected = [...(raw.events || []), ...(raw.communications || [])]
+    .filter(row => channelOf(row) === 'technical').length;
+  const ctx = context(data, 'en');
+  ctx.filters('communications').channel = 'technical';
+  const technical = rows(renderView('communications', ctx));
+  check(`${prefix} the technical log keeps its own records`, technical === technicalExpected,
+    `${technical} of ${technicalExpected}`);
+}
+
+// The board: lanes count their own cards, every card is legible, a dependency chip
+// repeats a blocker the snapshot really declares, and the preview line is never a
+// structured record coerced to text. The board is the Missions tab.
+function verifyTasks(html, raw, prefix) {
+  const markup = html['missions.en'] || '';
+  const lanes = [...markup.matchAll(/<section class="hv-lane[^"]*"><header>[\s\S]*?<h3>([^<]*)<\/h3><small>(\d+)<\/small><\/header><div>([\s\S]*?)<\/div><\/section>/g)];
+  check(`${prefix} lanes are labelled and counted`, lanes.length > 0, 'no lanes rendered');
+  const laneCards = (body) => (body.match(/class="hv-task"/g) || []).length;
+  const miscounted = lanes.filter(([, , count, body]) => String(laneCards(body)) !== count)
+    .map(([, name, count, body]) => `${name}: header ${count}, cards ${laneCards(body)}`);
+  check(`${prefix} every lane count matches its cards`, miscounted.length === 0, miscounted.join(', '));
+  const cards = [...markup.matchAll(/class="hv-task"[\s\S]*?<\/button>/g)].map((match) => match[0]);
+  check(`${prefix} every card carries a title and a status`,
+    cards.length > 0 && cards.every((card) => /class="hcc-status[^"]*"/.test(card) && /<strong>[^<—]/.test(card)),
+    `${cards.length} card(s)`);
+  const chips = cards.map((card) => [stripTags(card.match(/class="hv-task-top"><span>([^<]*)/)?.[1]),
+    card.match(/Dependencies · (\d+)/)?.[1]]).filter(([, count]) => count != null);
+  const wrongDeps = chips.filter(([id, count]) => {
+    const task = (raw.tasks || []).find((item) => String(item.id) === id);
+    return !task || declaredDeps(task) !== Number(count);
+  }).map(([id, count]) => `${id}: chip ${count} of ${declaredDeps((raw.tasks || []).find((item) => String(item.id) === id) || {})}`);
+  check(`${prefix} dependency chips repeat a declared blocker`, wrongDeps.length === 0,
+    wrongDeps.join(', ') || `${chips.length} chip(s), all declared`);
+  // Today the collector sends no `activity` and no `description` on live tasks, so a
+  // board may legitimately render no preview line at all. What must never happen is a
+  // structured record reaching the card as text: the card interpolates `activity` with
+  // no shape check, so the day the collector starts shipping a record there, this fails.
+  const previews = [...markup.matchAll(/class="hv-task-preview">([\s\S]*?)<\/span>/g)].map((m) => stripTags(m[1]));
+  check(`${prefix} no card previews a coerced record`,
+    previews.every((line) => line && !line.includes('[object Object]') && line !== 'undefined'),
+    `${previews.length} preview line(s)`);
+}
+
+// --- polling guards -----------------------------------------------------------
+
+// The refresh loop is DOM- and timer-driven, so the harness cannot drive it, but
+// two of its invariants are ordering contracts inside poll() and are worth
+// pinning to the source.
+heading('Polling guards (app.js)');
+const appSource = readFileSync(new URL('app.js', web), 'utf8');
+const pollStart = appSource.indexOf('async function poll(');
+const pollBody = pollStart < 0 ? '' : appSource.slice(pollStart, appSource.indexOf('\n}\n', pollStart));
+const guardRelease = pollBody.indexOf('state.polling = false');
+const epochCheck = pollBody.indexOf('if (epoch !== state.epoch');
+check('poll() body is found in app.js', pollBody.length > 0, 'did the refresh loop move?');
+check('the polling guard is released before the epoch check',
+  guardRelease >= 0 && epochCheck >= 0 && guardRelease < epochCheck,
+  `guard ${guardRelease}, epoch ${epochCheck}`);
+check('returning to the tab forces an immediate read',
+  /visibilitychange[^\n]*poll\(true\)/.test(appSource));
+
+// --- demo fixture ------------------------------------------------------------
+
+heading('Demo fixture');
+const demoHtml = renderAll('demo', demoData(), true);
+check('demo team lists the roster', demoHtml['team.en'] && demoHtml['team.en'].includes('worker_atlas'));
+check('demo graph draws its links', demoHtml['graph.en']?.includes('class="hcc-edges">'));
+// One tab, one graph: the navigation must not grow a second page that draws the team.
+check('the team tab is the only route to the graph',
+  !/\n\s*(graph|squad):\s*\[/.test(appSource) && /renderGraph\(ctx\)\}\$\{renderView\('team'/.test(appSource),
+  'the unified team page must render the graph and the roster in one route');
+verifyCounters(demoHtml, demoData(), demoData(), 'demo');
+verifyTasks(demoHtml, demoData(), 'demo');
+verifyCommsFeed(demoHtml, demoData(), demoData(), 'demo');
+
+// --- live snapshot ------------------------------------------------------------
+
+if (!existsSync(snapshotPath)) {
+  heading('Live snapshot');
+  notes.push(`SKIPPED: no snapshot at ${snapshotPath}`);
+} else {
+  const raw = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+  const profiles = {
+    single_profile_mode: false,
+    profiles: (raw.agents || []).filter(agent => agent.kind === 'profile')
+      .map(agent => ({name: agent.profile || agent.name, model: agent.model || null})),
+  };
+  globalThis.fetch = async (href) => {
+    const path = new URL(href).pathname;
+    const body = path.endsWith('/api/profiles') ? profiles : raw;
+    return {ok: true, status: 200, statusText: 'OK', json: async () => body};
+  };
+  const data = await readLive();
+
+  heading('Live mapping (readLive)');
+  check('snapshot grants access', data.access === true);
+  check('employees survive as names',
+    data.employees.length === (raw.employees || []).length &&
+    data.employees.every(name => typeof name === 'string' && name.trim()),
+  `${data.employees.length} of ${(raw.employees || []).length}`);
+  for (const key of ['agents', 'runs', 'events', 'communications', 'tasks', 'edges', 'pi_jobs', 'employees', 'piLinks']) {
+    check(`${key} carried over`, data[key].length === (raw[key] || []).length,
+      `${data[key].length} of ${(raw[key] || []).length}`);
+  }
+  check('metrics carried over', JSON.stringify(data.metrics) === JSON.stringify(raw.metrics));
+
+  heading('Team tab');
+  const liveHtml = renderAll('live', data, false);
+  // "Active executors" counts the records that execute work and report it live. An
+  // employee profile's v2 `state` is the authority for that; the older status
+  // vocabulary is only the fallback for records that carry no state. The Pi runtime
+  // bridge is listed on the page (the Team scope covers gateways and Pi roles) but it
+  // carries work rather than doing it, and a Pi role is inventory until something is
+  // dispatched from it.
+  verifyCounters(liveHtml, raw, data, 'team');
+  verifyTasks(liveHtml, raw, 'live');
+  // agent.activity is a structured record; its state label and detail must reach
+  // the Team rows as text. The label is the live signal, so it renders beside
+  // lastAction rather than hiding behind it, and a record without lastAction
+  // falls back to the activity text alone.
+  const activity = (raw.agents || []).find(agent => agent.activity?.state === 'processing_context');
+  if (activity) {
+    check('activity record renders as text', liveHtml['team.en']?.includes('Processing context') &&
+      liveHtml['team.en'].includes(activity.activity.detail),
+      `agent ${activity.name}: label or detail missing from the team rows`);
+    check('activity record renders as text (ru)', liveHtml['team.ru']?.includes('Обработка контекста'));
+  } else {
+    notes.push('team: no processing_context activity in this snapshot, text-render checks skipped');
+  }
+  // The shadowing class: lastAction used to swallow the activity line, leaving the
+  // live state invisible for exactly the busiest agent.
+  const shadowed = (raw.agents || []).find(agent => agent.lastAction &&
+    agent.activity?.state === 'processing_context' && agent.activity.detail);
+  if (shadowed) {
+    // The join happens inside one row's work line, so requiring the exact
+    // concatenation pins the activity to the agent that carries both fields.
+    check('activity renders beside lastAction, not shadowed by it',
+      liveHtml['team.en']?.includes(`${shadowed.lastAction} · Processing context`),
+      `agent ${shadowed.name} carries both lastAction and live activity`);
+  }
+  check('working state chip renders', liveHtml['team.en']?.includes('>Working<') &&
+    liveHtml['team.ru']?.includes('>В работе<'));
+  // The team tab is the graph plus the monitor roster, so a name has to be reachable in one
+  // of the two; nothing is allowed to disappear with the retired Team page.
+  const roster = `${liveHtml['team.en'] || ''}${liveHtml['graph.en'] || ''}`;
+  check('every employee is reachable on the team tab', (raw.employees || []).every(name => roster.includes(`>${name}<`)),
+    'employee names missing from the team roster and the graph');
+
+  heading('Communications tab');
+  const routeOf = (html) => [...html.matchAll(/<span class="hv-event-route">([\s\S]*?)<\/span><span class="hv-event-title">/g)]
+    .map((match) => plain(match[1]));
+  // One route is "<from> → <to>"; labels are compared per side, so a name that merely
+  // contains a kind label ("Async delegation") cannot stand in for the real thing.
+  const routeSideNames = (route) => route.split('→').map((side) => side.trim());
+  // The message feed is the union of the session stream and the board conversation, and
+  // the expectation is computed from both raw collections, never from the render.
+  const feed = feedOf(raw);
+  const communication = feed.map(({row}) => row);
+  const routes = routeOf(liveHtml['communications.en'] || '');
+  check('every communication renders a route', routes.length === communication.length,
+    `${routes.length} of ${communication.length} (`
+    + `${(raw.events || []).filter(event => channelOf(event) === 'communication').length} from events, `
+    + `${(raw.communications || []).filter(event => channelOf(event) === 'communication').length} from the boards)`);
+  const rawIds = routes.filter(route => /(^|>|\s)(worker|session|profile|pi_job|pi|subagent|delegation|card):/.test(route));
+  check('no typed identifier leaks into a route', rawIds.length === 0, rawIds.slice(0, 3).join(' | '));
+  // The agent filter lists one option per endpoint, and it is the same stream: an
+  // option labelled with a bare identifier is the same defect in a different control.
+  const agentSelect = (liveHtml['communications.en'] || '').match(/<select id="hv-filter-agent"[\s\S]*?<\/select>/)?.[0] || '';
+  const filterLabels = [...agentSelect.matchAll(/<option value="[^"]*"[^>]*>([^<]*)<\/option>/g)].map((match) => plain(match[1]));
+  const rawFilterLabels = filterLabels.filter((label) => /(^|>|\s)(worker|session|profile|pi_job|pi|subagent|delegation|card):/.test(label));
+  check('the agent filter never offers a bare identifier', filterLabels.length > 0 && rawFilterLabels.length === 0,
+    rawFilterLabels.length ? rawFilterLabels.slice(0, 3).join(' | ') : `only the "All" option (${filterLabels.length})`);
+  const records = [...(raw.agents || []), ...(raw.runs || [])];
+  const resolves = (event, side) => {
+    const id = side === 'from' ? event.from : event.to;
+    const name = side === 'from' ? event.fromName : event.toName;
+    return Boolean(name) || (id != null && records.some(agent =>
+      agent.id === id || agent.name === id || agent.profile === id));
+  };
+  const endpointOf = (event, side) => side === 'from' ? event.from : event.to;
+  const otherOf = (event, side) => side === 'from' ? event.to : event.from;
+  // An endpoint that is simply absent reads as "Unassigned"; an endpoint whose record
+  // has been dropped reads as the kind of thing its identifier names.
+  const partyLabels = {
+    delegation: ['Delegation', 'Делегирование'], subagent: ['Subagent', 'Субагент'],
+    worker: ['Worker run', 'Запуск воркера'], session: ['Session', 'Сессия'],
+    pi: ['Pi Bridge', 'Pi-мост'], pi_job: ['Pi job', 'Pi-задание'], card: ['Task card', 'Карточка задачи'],
+  };
+  const expectedUnassigned = communication.reduce((total, event) => total +
+    ['from', 'to'].filter(side => !endpointOf(event, side) && otherOf(event, side)).length, 0);
+  const unassigned = routes.filter(route => route.includes('Unassigned')).length;
+  check('a missing endpoint is labelled, not blank', unassigned === expectedUnassigned,
+    `${unassigned} of ${expectedUnassigned}`);
+  const routesRu = routeOf(liveHtml['communications.ru'] || '');
+  check('a missing endpoint is labelled (ru)',
+    routesRu.filter(route => route.includes('Не назначено')).length === expectedUnassigned);
+  const orphanPrefixes = [...new Set(communication.flatMap((event) => ['from', 'to']
+    .filter((side) => endpointOf(event, side) && !resolves(event, side))
+    .map((side) => String(endpointOf(event, side)).split(':')[0])
+    .filter((prefix) => partyLabels[prefix])))];
+  const unlabeled = orphanPrefixes.filter((prefix) => !routes.some((route) => routeSideNames(route).includes(partyLabels[prefix][0])));
+  const unlabeledRu = orphanPrefixes.filter((prefix) => !routesRu.some((route) => routeSideNames(route).includes(partyLabels[prefix][1])));  if (!orphanPrefixes.length) notes.push('communications: no orphan endpoint in this snapshot, kind labels unexercised');
+  check('an endpoint with no record reads as its kind', unlabeled.length === 0,
+    `no label for ${unlabeled.join(', ')}`);
+  check('an endpoint with no record reads as its kind (ru)', unlabeledRu.length === 0,
+    `no label for ${unlabeledRu.join(', ')}`);
+  check('routes keep both endpoints', routes.every(route => route.includes('→') || !route.includes('—')));
+  verifyCommsFeed(liveHtml, raw, data, 'team');
+
+  heading('Team tab · live graph');
+  if (liveHtml['graph.en']) verifyGraph(liveHtml['graph.en'], raw);
+  else check('graph renders for live data', false, 'render failed above');
+
+  heading('Pi route placement');
+  for (const field of ['recentPi', 'recentPiDelegation']) {
+    const route = data[field];
+    if (!route?.nodes?.length) { notes.push(`${field}: no route in this snapshot`); continue; }
+    const positions = placeAgents(route.nodes, route.links);
+    check(`${field} places every node`,
+      positions.length === route.nodes.length && positions.every(pos => Number.isFinite(pos.x) && Number.isFinite(pos.y)),
+      `${positions.length} of ${route.nodes.length}`);
+    // A card is a box, so a placement is only usable when no two of them share pixels: route
+    // playback draws every node it places, so an overlap here is a card printed over a card.
+    const boxes = positions.map((pos, index) => ({x: pos.x, y: pos.y, w: index ? 152 : 164, h: index ? 136 : 158}));
+    const clashes = [];
+    boxes.forEach((box, index) => boxes.slice(index + 1).forEach((other, offset) => {
+      if (Math.abs(box.x - other.x) * 2 < box.w + other.w
+        && Math.abs(box.y - other.y) * 2 < box.h + other.h) {
+        clashes.push(`${route.nodes[index].id} / ${route.nodes[index + 1 + offset].id}`);
+      }
+    }));
+    check(`${field} places cards without overlapping them`, clashes.length === 0, clashes.slice(0, 4).join(', '));
+  }
+
+  heading('The tree spends page length, never width');
+  {
+    // The shape of the world decides the scale a stage can hold. Width is the axis nobody can
+    // scroll to reach, so a roster that grows sideways instead of downward is fitted below the
+    // size where a card name is readable. 2 576 is the tallest card the stage allows (STAGE.max
+    // minus its padding), and the graph is never given a stage wider than this in the webui.
+    const STAGE_MAX = 2600, STAGE_PAD = 24, STAGE_WIDTH = 900, LEGIBLE = 0.62;
+    const shown = (data.agents || []).filter(agent => agent && agent.id);
+    const world = treeWorld(shown);
+    if (!world) {
+      notes.push('tree layout: no parentage on the wire for this snapshot');
+    } else {
+      // The stage scales the world by what both axes allow, exactly as fit() does, so the check
+      // measures the scale a reader actually gets rather than one axis in isolation. A world a
+      // little taller than the tallest stage is not a defect — the stage shrinks it by a hair and
+      // draws a wider tree larger — but a world that forces the picture under the size where a
+      // 12px card name stops being readable is.
+      const room = (STAGE_MAX - STAGE_PAD) / world.height;
+      const zoom = Math.min(1, STAGE_WIDTH / world.width, room);
+      check('a tree never needs shrinking past the point where a card is readable',
+        zoom >= LEGIBLE, `world ${world.width}x${world.height}, scale ${zoom.toFixed(2)}`);
+      check('a tree is not taller than the tallest stage at a readable scale',
+        room >= LEGIBLE, `world ${world.height}px, height scale ${room.toFixed(2)}`);
+      check('a tree fills the stage it was given', world.width >= STAGE_WIDTH * LEGIBLE * 1.4,
+        `world ${world.width}px against a ${STAGE_WIDTH}px stage`);
+    }
+    // A band longer than the row budget splits sideways rather than stretching down the page.
+    const band = (count) => treeWorld(Array.from({length: count}, (_, index) => ({
+      id: `p${index}`, kind: 'profile', name: `P${index}`,
+      parent: index ? 'p0' : null, status: 'idle',
+    })));
+    const packed = band(16), split = band(40);
+    check('a long band grows wide instead of taller',
+      split.width > packed.width && split.height <= 2600 - 24,
+      `16 agents ${packed.width}x${packed.height}, 40 agents ${split.width}x${split.height}`);
+  }
+
+  heading('A connecting line ends in the gutter, never under a card');
+  {
+    // A card is opaque and painted above the lines, so an arrowhead that lands inside one states
+    // nothing at all. Trimming every line by a fixed length cannot avoid that: cards are 160x144
+    // and a working band stacks rows 170px apart, so neighbours can sit closer together than a
+    // card is wide, and a fixed retraction then walks the end backwards into the card it was
+    // pointing at — which is how most of the graph lost its directions once. Measure the ends of
+    // every line the tree draws, against the rectangles as the browser draws them.
+    const shown = (data.agents || []).filter(agent => agent && agent.id);
+    const world = treeWorld(shown);
+    if (!world) {
+      notes.push('edge geometry: no parentage on the wire for this snapshot');
+    } else {
+      const population = new Set(shown.map(agent => agent.id));
+      const core = shown[0]?.id;
+      const boxOf = id => cardBox(id === core, Boolean(world.folded?.has(id)));
+      const rects = shown.map(agent => {
+        const point = world.coords.get(agent.id);
+        const box = boxOf(agent.id);
+        return {id: agent.id, x: point.x, y: point.y,
+          left: point.x - box.w / 2, right: point.x + box.w / 2,
+          top: point.y - box.h / 2, bottom: point.y + box.h / 2};
+      });
+      const rectOf = id => rects.find(rect => rect.id === id);
+      const covers = (rect, at) => at.x > rect.left + 1 && at.x < rect.right - 1
+        && at.y > rect.top + 1 && at.y < rect.bottom - 1;
+      let lines = 0, shortest = Infinity;
+      const own = [], intruders = [], stubs = [];
+      for (const link of data.edges || []) {
+        const from = link?.from, to = link?.to;
+        if (!population.has(from) || !population.has(to) || from === to) continue;
+        const ends = edgeEnds(rectOf(from), rectOf(to), boxOf(from), boxOf(to));
+        const shaft = Math.hypot(ends.head.x - ends.start.x, ends.head.y - ends.start.y);
+        lines += 1;
+        shortest = Math.min(shortest, shaft);
+        if (covers(rectOf(to), ends.head) || covers(rectOf(from), ends.start)) own.push(`${from}\u2192${to}`);
+        const other = rects.find(rect => rect.id !== from && rect.id !== to && covers(rect, ends.head));
+        if (other) intruders.push(`${from}\u2192${to} under ${other.id}`);
+        if (shaft < 10) stubs.push(`${from}\u2192${to} ${shaft.toFixed(1)}px`);
+      }
+      check('no line ends inside the card it points at', own.length === 0, own.slice(0, 3).join(', '));
+      check('no line end is hidden under a neighbouring card', intruders.length === 0,
+        intruders.slice(0, 3).join(', '));
+      check('every line keeps a shaft an arrow can sit on', stubs.length === 0,
+        stubs.slice(0, 3).join(', '));
+      notes.push(`edge geometry: ${lines} lines, shortest shaft ${Number.isFinite(shortest) ? shortest.toFixed(1) : 'n/a'}px`
+        + (lines ? '' : ' (this snapshot draws no lines between placed agents)'));
+    }
+  }
+
+  heading('Task history dialog');
+  // The dialog renders nothing until it is clicked, which is how a broken one shipped green
+  // once. Call its markup builder the way the click handler does, for both readings of the log.
+  {
+    const taskCtx = context(data, 'en');
+    const [task] = data.tasks || [];
+    const entries = (data.events || []).slice(-6).map(event => ({
+      kind: event.kind, actor: event.from, target: event.to,
+      text: event.body || event.detail || '', at: event.at, active: false,
+    }));
+    const dialog = renderTaskHistory({
+      task: task ? {id: task.id, title: task.title, status: task.status, assignee: task.assignee, comments: []} : null,
+      entries, truncated: false,
+    }, taskCtx, {mode: 'all'});
+    const running = renderTaskHistory({task: null, entries, truncated: false}, taskCtx, {mode: 'active'});
+    const rows = (markup) => (markup.match(/hcc-message-card/g) || []).length;
+    check('the task dialog lists the events it was given', rows(dialog) === entries.length,
+      `${rows(dialog)} of ${entries.length}`);
+    check('the task dialog offers both readings of the log',
+      dialog.includes('data-hist-mode="all"') && dialog.includes('data-hist-mode="active"'));
+    check('the still-running reading never invents a row', rows(running) <= rows(dialog));
+    // A kind the collector invented must still read as words, not as its database spelling.
+    const kinds = [...dialog.matchAll(/hcc-message-card[\s\S]{0,900}?<strong>([^<]*)</g)]
+      .map(match => match[1]);
+    check('no task event is shown with its raw kind code',
+      kinds.length === entries.length && kinds.every(kind => kind.length > 0 && !/^[a-z0-9_]+$/.test(kind)),
+      kinds.slice(0, 3).join(' | '));
+    check('a node without history says so instead of throwing',
+      renderTaskHistory(null, taskCtx, {mode: 'all'}).includes('No task history is available'));
+    for (const literal of leakLiterals) {
+      check(`the task dialog leaks no ${literal}`, !dialog.includes(literal) && !running.includes(literal));
+    }
+  }
+
+  heading('Card facts are read from the answer the sidecar really sends');
+  {
+    // The block above the log showed "Unknown / — / 0" over every live card. The reason was two
+    // shapes for one thing: /task/history names the card with a *string* reference
+    // ("dept-hcc:t_02cf3238") and states status, assignee and the comment tally at the top level of
+    // its answer, while a kanban task record carries those facts on the object — and the fixture
+    // this test had been using was only ever the object, so the defect was invisible here. Render
+    // the live shape for the real cards of this snapshot and read the three facts back out of the
+    // markup, which is the only place a reader can see them.
+    const taskCtx = context(data, 'en');
+    const entries = (data.events || []).slice(-4).map(event => ({
+      kind: event.kind, actor: event.from, target: event.to,
+      text: event.body || event.detail || '', at: event.at, active: false,
+    }));
+    const metaOf = (markup) => {
+      const block = markup.match(/<dl class="hcc-selected-meta">[\s\S]*?<\/dl>/)?.[0] || '';
+      const plain = (cell) => String(cell || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+      const cells = [...block.matchAll(/<dd>([\s\S]*?)<\/dd>/g)].map(cell => cell[1]);
+      const chip = /state-([a-z_]*)/.exec(cells[0] || '');
+      return {block, state: chip ? chip[1] : null, status: plain(cells[0]),
+        assignee: plain(cells[1]), comments: plain(cells[2])};
+    };
+    const cards = (data.tasks || []).filter(task => task?.board && task?.id).slice(0, 12);
+    check('the snapshot carries cards to read the live payload shape against', cards.length > 0,
+      `${cards.length} cards`);
+    // Exactly the keys taskhistory.py puts in the answer, with `task` a string reference.
+    const livePayload = task => ({
+      board: task.board, task_id: String(task.id).split(':').pop(), task: taskHistoryKey(task),
+      title: task.title || '', status: task.status, assignee: task.assignee || '',
+      entries, count: entries.length, truncated: false,
+      stats: {assembled: entries.length, noise: 0, jobs: 0, events: entries.length,
+        comments: (task.comments || []).length},
+    });
+    const mismatched = [];
+    const unknown = [];
+    for (const task of cards) {
+      const payload = livePayload(task);
+      const meta = metaOf(renderTaskHistory(payload, taskCtx, {mode: 'all'}));
+      if (meta.state !== String(task.status || '').toLowerCase()
+        || meta.assignee !== String(task.assignee || '—')
+        || meta.comments !== taskCtx.fmt((task.comments || []).length)) {
+        mismatched.push(`${task.id}: ${meta.state}/${meta.assignee}/${meta.comments}, want `
+          + `${String(task.status || '').toLowerCase()}/${task.assignee || '—'}/${taskCtx.fmt((task.comments || []).length)}`);
+      }
+      if (meta.block.includes('state-unknown') || /Unknown/.test(meta.block)) unknown.push(task.id);
+    }
+    check('the meta block states the status, assignee and comment tally the live payload carries',
+      mismatched.length === 0, mismatched.slice(0, 3).join(' | '));
+    check('a live card is never shown as "Unknown" because its facts stood one level further out',
+      unknown.length === 0, unknown.slice(0, 3).join(' | '));
+
+    // A running card, named the way the Lead named the defect: the chip must read the state and
+    // the tally must be the number, not the defaults the string shape used to fall back to.
+    const running = renderTaskHistory({
+      board: 'dept-demo', task_id: 't_demo', task: 'dept-demo:t_demo', title: 'Ship the drawer',
+      status: 'running', assignee: 'atlas', entries, count: entries.length, truncated: false,
+      stats: {assembled: 4, noise: 0, jobs: 1, events: 3, comments: 7},
+    }, taskCtx, {mode: 'all'});
+    const runningMeta = metaOf(running);
+    check('a running card shows its own state chip, not state-unknown',
+      runningMeta.state === 'running' && !running.includes('state-unknown') && !/Unknown/.test(runningMeta.block),
+      `state=${runningMeta.state}`);
+    check('a running card shows its own assignee and comment tally',
+      runningMeta.assignee === 'atlas' && runningMeta.comments === taskCtx.fmt(7),
+      `${runningMeta.assignee} / ${runningMeta.comments}`);
+
+    // The object shape stays supported: it is what the demo fixture and a kanban task record look
+    // like, and a tally stated as a list of comments is a real number, not a missing one.
+    const objectMeta = metaOf(renderTaskHistory({
+      task: {id: 't_1', status: 'blocked', assignee: 'nova', comments: [{}, {}, {}, {}, {}]},
+      entries, truncated: false,
+    }, taskCtx, {mode: 'all'}));
+    check('the object form of the card still states its facts',
+      objectMeta.state === 'blocked' && objectMeta.assignee === 'nova' && objectMeta.comments === taskCtx.fmt(5),
+      `${objectMeta.state} / ${objectMeta.assignee} / ${objectMeta.comments}`);
+    // What is not stated is left unstated rather than invented: no facts, no block; a stated zero
+    // is a zero, not a dash.
+    check('a payload with no card facts draws no meta block',
+      metaOf(renderTaskHistory({entries: [], count: 0, truncated: false}, taskCtx, {mode: 'all'})).block === '');
+    check('a card stated to have no comments says zero rather than a dash',
+      metaOf(renderTaskHistory({task: 'dept-demo:t_zero', status: 'done', assignee: 'atlas',
+        stats: {comments: 0}, entries, count: entries.length, truncated: false}, taskCtx, {mode: 'all'})).comments === taskCtx.fmt(0));
+  }
+
+  heading('Task history is complete and only live work looks live');
+  {
+    // The sidecar marks every row of an *open card* active, which describes the card and not the
+    // event: "created" and "left a comment" are never still running. And a log that stops in the
+    // middle with no way to go further is not the full history the dialog promises.
+    const taskCtx = context(data, 'en');
+    const first = Date.parse('2026-01-01T00:00:00Z');
+    const entries = Array.from({length: 140}, (_, index) => ({
+      at: new Date(first + index * 60000).toISOString(),
+      kind: index % 4 === 0 ? 'created' : index % 4 === 1 ? 'comment'
+        : index % 4 === 2 ? 'status' : 'job',
+      actor: 'worker', target: 'card', text: `event ${index}`,
+      source: index % 4 === 3 ? 'bridge' : 'kanban',
+      active: true, // an open card: the sidecar says so about all 140 rows
+    }));
+    const open = {entries, count: entries.length, truncated: false};
+    const rows = (markup) => (markup.match(/hcc-message-card/g) || []).length;
+    const badges = (markup) => (markup.match(/still running/g) || []).length;
+    const openJobs = entries.filter(entry => entry.source === 'bridge').length;
+    const paged = renderTaskHistory(open, taskCtx, {mode: 'all'});
+    const whole = renderTaskHistory(open, taskCtx, {mode: 'all', limit: 0});
+    const active = renderTaskHistory(open, taskCtx, {mode: 'active', limit: 0});
+    check('a long log offers the rest of itself instead of stopping',
+      rows(paged) < entries.length && /data-hist-more/.test(paged) && rows(whole) === entries.length,
+      `${rows(paged)} shown first, ${rows(whole)} after asking`);
+    check('only unfinished work is called still running',
+      badges(whole) === openJobs && badges(active) === openJobs,
+      `${badges(whole)} badges for ${openJobs} open jobs`);
+    check('the active filter shows unfinished work and nothing else',
+      rows(active) === openJobs, `${rows(active)} rows of ${entries.length}`);
+    check('the dialog states whether what is on screen is the whole log',
+      /Complete log/.test(whole) && !/Showing \d+ of/.test(whole), 'complete log claim');
+    const partial = renderTaskHistory({entries: entries.slice(0, 10), count: 140, truncated: true},
+      taskCtx, {mode: 'all', limit: 0});
+    check('a list shorter than the card reports the difference',
+      /Showing 10 of 140/.test(partial), 'counters');
+    check('nothing in the dialog is cut off with no way back',
+      !/not shown|не показаны/i.test(paged) && !/not shown|не показаны/i.test(whole));
+    for (const literal of leakLiterals) {
+      check(`the long task log leaks no ${literal}`,
+        !whole.includes(literal) && !paged.includes(literal) && !active.includes(literal));
+    }
+  }
+
+  heading('Flow moves only where work is happening');
+  {
+    const css = readFileSync(new URL('app.css', web), 'utf8');
+    check('traffic has a flow animation to run', /@keyframes hcc-flow/.test(css));
+    check('only a live line animates',
+      /\.hcc-edge\.is-live[^{]*\{[^}]*animation: hcc-flow/.test(css));
+    const past = /\.hcc-edge\.is-past[^{]*\{([^}]*)\}/.exec(css);
+    check('an archived line never animates', Boolean(past) && !/animation/.test(past[1]),
+      past ? past[1].trim() : 'no rule');
+    check('an archived line is drawn dimmer than traffic', /opacity: \.[0-3]\d*[;\s}]/.test(past?.[1] || ''),
+      past ? past[1].trim() : 'no rule');
+    check('reduced motion stops the flow',
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]{0,400}animation-duration: \.01ms/.test(css));
+  }
+
+  heading('Task history route');
+  {
+    // The dossier composes `board:id` from a card, and the click handler splits it back at the
+    // last colon. A v3 card id already carries its board, so composing the key naively asks the
+    // endpoint for a card that does not exist and the dialog opens saying history is
+    // unavailable — which is precisely how it shipped once, green, because nothing clicked it.
+    const cards = (data.tasks || []).filter(task => task.id && task.board);
+    const broken = [];
+    for (const task of cards) {
+      const key = taskHistoryKey(task);
+      const cut = String(key).lastIndexOf(':');
+      const board = String(key).slice(0, cut);
+      const id = String(key).slice(cut + 1);
+      const raw = String(task.id);
+      const bare = raw.startsWith(`${task.board}:`) ? raw.slice(task.board.length + 1) : raw;
+      if (board !== task.board || id !== bare || !id || id.includes(':')) broken.push(`${raw} -> ${key}`);
+    }
+    check('every card composes a history key the endpoint can read', broken.length === 0,
+      `${cards.length} cards; ${broken.slice(0, 3).join(', ')}`);
+    // The split is only unambiguous while a board slug holds no colon of its own.
+    check('no board slug contains a colon', cards.every(task => !task.board.includes(':')),
+      cards.map(task => task.board).filter(board => board.includes(':')).join(', '));
+    check('a card with no board or no id composes no key',
+      taskHistoryKey({board: 'dept-a', id: null}) === null && taskHistoryKey({id: 't_1'}) === null
+        && taskHistoryKey(null) === null);
+  }
+}
+
+// --- report -------------------------------------------------------------------
+
+for (const note of notes) process.stdout.write(`\n${note}\n`);
+process.stdout.write(`\n${failures.length ? `${failures.length} failed` : 'all green'} · ${checks} checks\n`);
+for (const failure of failures) process.stdout.write(`  ✗ ${failure}\n`);
+process.exit(failures.length ? 1 : 0);
