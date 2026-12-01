@@ -21,7 +21,7 @@ globalThis.matchMedia = () => ({matches: false, addEventListener() {}, removeEve
 
 const {icon, esc, avatar, relTime, statusChip, safeHref} = await import(new URL('ui.js', web));
 const {renderView} = await import(new URL('views.js', web));
-const {renderGraph, observeGraphResize, placeAgents, renderTaskHistory, taskHistoryKey, treeWorld, cardBox, edgeEnds} = await import(new URL('graph.js', web));
+const {renderGraph, observeGraphResize, placeAgents, renderTaskHistory, taskHistoryKey, treeWorld, cardBox, edgeEnds, edgePath} = await import(new URL('graph.js', web));
 const {readLive} = await import(new URL('live.js', web));
 const {demoData} = await import(new URL('demo.js', web));
 
@@ -153,7 +153,15 @@ function channelOf(event) {
 
 // The topology the snapshot justifies, computed here from raw JSON so the
 // rendered graph is measured against the data rather than against itself.
+function expectedDepartmentAliases(raw) {
+  const agents=new Map((raw.agents || []).map(agent=>[agent.id,agent]));
+  return new Map([...agents.values()].filter(agent=>agent.kind==='pi' && typeof agent.jobId==='string' && agent.jobId &&
+    agent.parent===`pi_job:${agent.jobId}` && agents.get(agent.parent)?.kind==='pi_job' && agents.get(agent.parent)?.jobId===agent.jobId)
+    .map(agent=>[agent.id,agent.parent]));
+}
+
 function expectedProfileLinks(raw, visible) {
+  const aliases=expectedDepartmentAliases(raw);
   const inventory = new Set([...(raw.agents || []),...(raw.piAgents || [])].map(agent => agent.id));
   const card = value => {
     const candidates = (raw.tasks || []).filter(task => task.id === value || `${task.board}:${task.id}` === value || task.id.split(':').at(-1) === value);
@@ -162,18 +170,18 @@ function expectedProfileLinks(raw, visible) {
   const jobs = new Map((raw.pi_jobs || []).map(job => [job.job_id,job]));
   const profile = name => inventory.has(name) ? name : inventory.has(`profile:${name}`) ? `profile:${name}` : null;
   const endpoint = value => {
-    if (inventory.has(value)) return value;
+    if (inventory.has(value)) return aliases.get(value) || value;
     if (String(value).startsWith('card:')) return profile(card(value.slice(5))?.assignee);
     if (String(value).startsWith('pi_job:')) return profile(jobs.get(value.slice(7))?.profile);
     return profile(value);
   };
-  const aliases = {delegate:'delegation',handoff:'dependency',dm:'message',pi_job:'delegation',task:'delegation',feedback:'message',result:'message'};
+  const kindAliases = {delegate:'delegation',handoff:'dependency',dm:'message',pi_job:'delegation',task:'delegation',feedback:'message',result:'message'};
   const links = new Map();
   for (const edge of raw.edges || []) {
     const from = endpoint(edge.from), to = endpoint(edge.to);
     if (!from || !to || from === to || !visible.has(from) || !visible.has(to)) continue;
     const input = edge.kind || edge.type;
-    const kind = aliases[input] || input || 'observed';
+    const kind = kindAliases[input] || input || 'observed';
     links.set(`${from}>${to}>${kind}`,kind);
   }
   return links;
@@ -313,7 +321,9 @@ function verifyGraph(graphHtml, raw) {
   // A snapshot that carries a parent chain is drawn as a tree, and the tree is the reason
   // the whole roster shows: an idle member is still part of the structure, so it must be on
   // the canvas and hanging off its parent, not filtered out for being busy or not.
-  const parented = (raw.agents || []).filter(agent => agent?.id && agent.parent);
+  const aliases=expectedDepartmentAliases(raw);
+  const canonicalAgents=(raw.agents || []).filter(agent=>!aliases.has(agent.id)).map(agent=>({...agent,parent:aliases.get(agent.parent) || agent.parent}));
+  const parented = canonicalAgents.filter(agent => agent?.id && agent.parent);
   const connectorGroup = /<g class="hcc-hierarchy">([\s\S]*?)<\/g>/.exec(graphHtml);
   const connectors = connectorGroup
     ? [...connectorGroup[1].matchAll(/class="hier-line[^"]*"/g)].length : 0;
@@ -323,7 +333,7 @@ function verifyGraph(graphHtml, raw) {
     check('every parented member hangs off its drawn parent', connectors === hangable.length,
       `${connectors} connectors for ${hangable.length} parented members on the canvas`);
     const absent = (raw.agents || []).filter(agent => agent?.id && agent.kind === 'profile' && !nodes.has(agent.id)).map(agent => agent.id);
-    const activeAbsent = (raw.agents || []).filter(agent => agent?.parent && agent.active === true && !nodes.has(agent.id)).map(agent => agent.id);
+    const activeAbsent = canonicalAgents.filter(agent => agent?.parent && agent.active === true && !nodes.has(agent.id)).map(agent => agent.id);
     check('every active executor remains on the canvas',activeAbsent.length === 0,activeAbsent.join(', '));
     check('the whole staff roster is on the canvas', absent.length === 0,
       `missing: ${absent.slice(0, 5).join(', ') || 'none'}`);
@@ -714,6 +724,192 @@ heading('Completed transfer endpoints survive only their signal window');
   } finally { Date.now=realNow; }
 }
 
+heading('Attested pending calls stay visible without becoming active');
+{
+  const data=demoData();
+  const binding={id:'alpha:pending',board:'alpha',title:'Current parent task',status:'running'};
+  const child=(id,extra={})=>({id:`subagent:${id}`,name:id,kind:'subagent',parent:'pi_job:open-pending',status:'unknown',state:'unknown',active:false,
+    activity:{state:'unknown'},observed:true,call_pending:true,current_call:true,bound_task:binding,...extra});
+  const pending=child('pending-current',{startedAt:new Date(Date.now()-75000).toISOString()});
+  const parent={id:'pi_job:open-pending',name:'Open parent',kind:'pi_job',parent:'profile:owner',status:'running',active:true,bound_task:binding};
+  data.agents=[{id:'profile:default',profile:'default',name:'Lead',kind:'profile',status:'idle'},
+    {id:'profile:owner',profile:'owner',name:'Owner',kind:'profile',parent:'profile:default',status:'idle',current_task:null},
+    {id:'profile:other',profile:'other',name:'Other',kind:'profile',parent:'profile:default',status:'idle',current_task:null},
+    parent,pending,child('past-turn',{current_call:false}),child('unobserved',{observed:false}),
+    child('unknown-only',{call_pending:undefined,current_call:undefined}),child('finished',{status:'completed',state:'completed'})];
+  data.boards=[{slug:'alpha',name:'Alpha',total:1},{slug:'beta',name:'Beta',total:0}];
+  data.tasks=[{...binding,assignee:'owner'}];
+  data.piAgents=[];data.piLinks=[];data.links=[];data.pi_jobs=[];data.events=[];data.communications=[];
+  // The actual delegation is old: pending must survive its expired signal window,
+  // but cannot manufacture ongoing transport or a live-process claim.
+  data.edges=[{from:parent.id,to:pending.id,kind:'delegate',board:'alpha',active:true,at:new Date(Date.now()-120000).toISOString()}];
+  const ctx=context(data,'en');
+  ctx.filters('graph').selected=pending.id;
+  const html=renderGraph(ctx);
+  check('an attested current pending call stays visible beyond transfer TTL',canvasNodes(html).has(pending.id) && canvasNodes(html).has(parent.id));
+  check('old-turn, unobserved, terminal and unknown-only calls remain hidden',!['past-turn','unobserved','finished','unknown-only'].some(id=>canvasNodes(html).has(`subagent:${id}`)));
+  const pendingCard=/<article[^>]*data-graph-node-id="subagent:pending-current"[\s\S]*?<\/article>/.exec(html)?.[0] || '';
+  check('pending visibility keeps unknown activity and does not increase activeCount',pendingCard.includes('data-state="unknown"') && html.includes('data-graph-active-count="1"') && pending.active===false);
+  check('pending shows observed result wait and call age without claiming process phase',pendingCard.includes('Awaiting result') && pendingCard.includes('<time title="Since the call">1m</time>'));
+  check('pending evidence alone creates no flow or packet',!html.includes('data-flow-edge=') && !html.includes('data-packet-index=') && !/<path class="hier-line is-live/.test(html));
+  check('pending dossier explicitly says execution is unconfirmed',html.includes('Awaiting evidence of execution or a result.'));
+  const archiveToggle=/data-graph-history-toggle[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] || '';
+  check('attested pending is not counted among hidden completed executors',/Completed executors · 4$/.test(plain(archiveToggle)));
+  Object.assign(ctx.filters('graph'),{board:'alpha',profile:'profile:owner'});
+  check('pending visibility respects matching board and verified owner',canvasNodes(renderGraph(ctx)).has(pending.id));
+  ctx.filters('graph').board='beta';
+  check('pending does not bypass an unrelated board filter',canvasNodes(renderGraph(ctx)).size===0);
+  Object.assign(ctx.filters('graph'),{board:'alpha',profile:'profile:other'});
+  check('pending does not bypass an unrelated owner intersection',canvasNodes(renderGraph(ctx)).size===0);
+  Object.assign(ctx.filters('graph'),{board:'',profile:''});
+  parent.active=false;
+  check('pending requires a positively open parent',!canvasNodes(renderGraph(ctx)).has(pending.id));
+  parent.active=true;parent.status='completed';
+  check('terminal parent rejects inconsistent stale pending evidence',!canvasNodes(renderGraph(ctx)).has(pending.id));
+  parent.status='running';pending.parent='pi_job:unverified';
+  check('pending cannot invent a missing job parent',!canvasNodes(renderGraph(ctx)).has(pending.id));
+  pending.parent=parent.id;pending.current_call=false;
+  check('a call stops being retained when its current-turn attestation ends',!canvasNodes(renderGraph(ctx)).has(pending.id));
+  pending.active=true;pending.status='running';pending.state='running';pending.activity={state:'running'};
+  const live=renderGraph(ctx);
+  check('independent backend active evidence still shows and counts a real executor',canvasNodes(live).has(pending.id) && live.includes('data-graph-active-count="2"'));
+  pending.active=false;pending.status='unknown';pending.state='unknown';pending.activity={state:'unknown'};
+  data.communications=[{id:'fresh-pending-result',channel:'communication',kind:'result',from_id:pending.id,to_id:parent.id,from:'pi',to:'pi',board:'alpha',task:'alpha:pending',at:new Date().toISOString(),active:false,title:'Observed result',body:'Result recorded'}];
+  check('a real fresh return retains normal TTL behavior independently of pending flags',canvasNodes(renderGraph(ctx)).has(pending.id) && renderGraph(ctx).includes('data-packet-index='));
+  data.communications=[];ctx.filters('graph').showHistory=true;
+  check('unconfirmed past calls remain inspectable through explicit history',canvasNodes(renderGraph(ctx)).has('subagent:past-turn'));
+}
+
+heading('Short reciprocal transfers keep readable arrow directions');
+{
+  const points=path=>path.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi).map(Number).reduce((out,value,i,all)=>{if(i%2===0)out.push({x:value,y:all[i+1]});return out;},[]);
+  const sample=(p,t)=>({x:(1-t)**3*p[0].x+3*(1-t)**2*t*p[1].x+3*(1-t)*t*t*p[2].x+t**3*p[3].x,
+    y:(1-t)**3*p[0].y+3*(1-t)**2*t*p[1].y+3*(1-t)*t*t*p[2].y+t**3*p[3].y});
+  const box={w:246,h:132};
+  const inside=(point,center,radius=0)=>Math.abs(point.x-center.x)<box.w/2+radius-1e-8 && Math.abs(point.y-center.y)<box.h/2+radius-1e-8;
+  const badDirection=[],intrusions=[],collapsed=[];
+  for(const vertical of [true,false]) for(const gap of [16,20,28,40,64]) {
+    const a={x:200,y:200};
+    const b=vertical ? {x:208,y:200+box.h+gap} : {x:200+box.w+gap,y:208};
+    const lanes=[];
+    for(const reverse of [false,true]) for(const bend of [0,26,-26,50,-50]) {
+      const from=reverse?b:a,to=reverse?a:b;
+      const p=points(edgePath(from,to,bend,{from:box,to:box}));
+      const tangent={x:p[3].x-p[2].x,y:p[3].y-p[2].y};
+      const magnitude=Math.hypot(tangent.x,tangent.y);
+      const direction=Math.sign(vertical ? to.y-from.y : to.x-from.x);
+      const along=vertical?tangent.y:tangent.x,across=vertical?tangent.x:tangent.y;
+      if(!magnitude || along*direction<=0 || Math.abs(across)>1e-8)badDirection.push(`${vertical}/${gap}/${reverse}/${bend}`);
+      // Both visible stroke and the radius-4 packet stay in the gutter. Also
+      // inspect the actual 12px arrowhead footprint, not only its center point.
+      for(let i=0;i<=30;i++) {
+        const point=sample(p,i/30);
+        if(inside(point,a,4)||inside(point,b,4))intrusions.push(`packet ${vertical}/${gap}/${bend}`);
+      }
+      const u={x:tangent.x/magnitude,y:tangent.y/magnitude};
+      for(const [along,cross] of [[2,0],[-10,5.4],[-10,-5.4]]) {
+        const point={x:p[3].x+u.x*along-u.y*cross,y:p[3].y+u.y*along+u.x*cross};
+        if(inside(point,a)||inside(point,b))intrusions.push(`arrow ${vertical}/${gap}/${bend}`);
+      }
+      if(!reverse)lanes.push(sample(p,.5)[vertical?'x':'y']);
+    }
+    if(new Set(lanes.map(value=>value.toFixed(5))).size!==lanes.length)collapsed.push(`${vertical}/${gap}`);
+  }
+  check('short vertical and horizontal return arrows point into the target face',badDirection.length===0,badDirection.slice(0,3).join(', '));
+  check('short-path packets and arrowheads stay outside both cards',intrusions.length===0,intrusions.slice(0,3).join(', '));
+  check('independent short fan lanes never collapse to one route',collapsed.length===0,collapsed.join(', '));
+  const long=points(edgePath({x:100,y:100},{x:500,y:400},26,{from:{w:160,h:144},to:{w:160,h:144}}));
+  const expected=[{x:182,y:161.5},{x:222.08,y:196.22},{x:291.68,y:342.38},{x:414,y:335.5}];
+  check('normal long curve and its fan retain their existing geometry',long.every((point,i)=>Math.abs(point.x-expected[i].x)<1e-8 && Math.abs(point.y-expected[i].y)<1e-8));
+  const data=demoData(), at=new Date().toISOString();
+  data.agents=[{id:'profile:default',profile:'default',name:'Lead',kind:'profile',status:'idle'},
+    {id:'profile:owner',profile:'owner',name:'Owner',kind:'profile',parent:'profile:default',status:'idle'},
+    {id:'pi_job:short',name:'Job',kind:'pi_job',parent:'profile:owner',status:'running',active:true},
+    {id:'subagent:short',name:'Child',kind:'subagent',parent:'pi_job:short',status:'completed',active:false}];
+  data.links=[];data.piLinks=[];data.piAgents=[];data.pi_jobs=[];data.edges=[];data.events=[];data.tasks=[];
+  data.communications=[{id:'short-out',channel:'communication',kind:'delegation',at,from:'pi_job:short',to:'subagent:short',body:'Delegated'},
+    {id:'short-return',channel:'communication',kind:'result',at,from:'subagent:short',to:'pi_job:short',body:'Returned',active:false}];
+  const html=renderGraph(context(data,'en'));
+  const group=(from,to)=>new RegExp(String.raw`<g[^>]*data-graph-from="${from}" data-graph-to="${to}"[\s\S]*?<\/g>`).exec(html)?.[0] || '';
+  const outward=/<path d="([^"]*)" class="kind-delegation"/.exec(group('pi_job:short','subagent:short'))?.[1];
+  const returned=/<path d="([^"]*)" class="kind-message"/.exec(group('subagent:short','pi_job:short'))?.[1];
+  const packetPaths=[...html.matchAll(/<circle[^>]*data-packet-index="\d+"[\s\S]*?<animateMotion path="([^"]*)"/g)].map(match=>match[1]);
+  check('both rendered short reciprocal packets use their exact visible shafts',Boolean(outward&&returned) && packetPaths.length===2 && packetPaths.includes(outward) && packetPaths.includes(returned));
+  const outPoints=outward&&points(outward),returnPoints=returned&&points(returned);
+  check('rendered child return has an upward arrow in its own separated lane',Boolean(outPoints&&returnPoints) && returnPoints[3].y<returnPoints[2].y && Math.abs(returnPoints[3].x-returnPoints[2].x)<1e-8 && Math.abs(outPoints[0].x-returnPoints[0].x)>20);
+}
+
+heading('Department Pi mirrors collapse without losing genuine children');
+{
+  const data=demoData(), at=new Date().toISOString();
+  const jobId='pb-mercury-proven',job=`pi_job:${jobId}`,mirror='pi:b61efc98512541f5ba136a1f';
+  const binding={id:'dept-demo:card',board:'dept-demo',title:'Mercury task',status:'running'};
+  data.agents=[{id:'profile:default',profile:'default',name:'Lead',kind:'profile',status:'idle'},
+    {id:'profile:mercury',profile:'mercury',name:'Mercury',kind:'profile',parent:'profile:default',status:'unknown',activity:{state:'waiting_subagent'}},
+    {id:job,jobId,name:'Canonical job',kind:'pi_job',parent:'profile:mercury',status:'running',active:true,bound_task:binding},
+    {id:mirror,jobId,name:'Pi Bridge',role:'Pi Bridge',kind:'pi',parent:job,status:'running',active:true,bound_task:binding},
+    {id:'subagent:worker',jobId,name:'worker',kind:'subagent',parent:mirror,status:'completed',active:false,bound_task:binding}];
+  data.boards=[{slug:'dept-demo',name:'Demo',total:1}];data.tasks=[{...binding,assignee:'mercury'}];
+  data.piAgents=[];data.pi_jobs=[];data.links=[];data.piLinks=[];data.edges=[];data.events=[];
+  data.communications=[{id:'mirror-out',channel:'communication',kind:'delegation',at,from:mirror,to:'subagent:worker',body:'Delegate',board:'dept-demo'},
+    {id:'mirror-return',channel:'communication',kind:'result',at,from:'subagent:worker',to:mirror,body:'Return',active:false,board:'dept-demo'},
+    {id:'mirror-self',channel:'communication',kind:'delegation',at,from:job,to:mirror,body:'Technical session alias',board:'dept-demo'}];
+  const original=JSON.stringify(data),ctx=context(data,'en');
+  const html=renderGraph(ctx);
+  check('proven same-job session mirror collapses into one canonical job',canvasNodes(html).has(job) && !canvasNodes(html).has(mirror) && canvasNodes(html).size===4);
+  check('a real child under the mirror remains attached and visible',canvasNodes(html).has('subagent:worker') && (html.match(/class="hier-line"/g)||[]).length===3);
+  check('Pi alias transfers canonicalize in both directions',html.includes(`data-graph-from="${job}" data-graph-to="subagent:worker"`) && html.includes(`data-graph-from="subagent:worker" data-graph-to="${job}"`));
+  check('collapsed execution aliases never create a self-transfer',!html.includes(`data-graph-from="${job}" data-graph-to="${job}"`) && !html.includes('Technical session alias'));
+  check('mirrored active execution is counted only once',html.includes('data-graph-active-count="1"') && /data-graph-kind="executor"[^>]*>Pi executors <strong>1<\/strong>/.test(html));
+  check('department canonicalization never rewrites shared source data',JSON.stringify(data)===original);
+  const ownerRow=/<button[^>]*class="hcc-agent-row" data-graph-agent="profile:mercury"[\s\S]*?<\/button>/.exec(html)?.[0] || '';
+  const leadRow=/<button[^>]*class="hcc-agent-row" data-graph-agent="profile:default"[\s\S]*?<\/button>/.exec(html)?.[0] || '';
+  check('department sidebar matches the actual activity instead of raw unknown status',ownerRow.includes('Waiting on a subagent') && !ownerRow.includes('>Unknown<'));
+  check('department sidebar labels the default profile as Lead',leadRow.includes('<strong>Lead</strong>') && !leadRow.includes('<strong>default</strong>'));
+  Object.assign(ctx.filters('graph'),{board:'dept-demo',profile:'profile:mercury'});
+  check('canonical alias events preserve board/profile scope',canvasNodes(renderGraph(ctx)).has('subagent:worker'));
+  data.recentPi={nodes:data.agents.slice(2),links:[{from:job,to:mirror,kind:'execution'},{from:mirror,to:'subagent:worker',kind:'delegation'}],at};
+  ctx.filters('graph').mode='recent-pi';
+  check('separate observed-route history keeps the original Pi session',canvasNodes(renderGraph(ctx)).has(mirror));
+  data.recentPi.nodes.push({...data.agents[1],status:'completed'});
+  const historical=renderGraph(ctx);
+  const recordedOwner=/<button[^>]*class="hcc-agent-row" data-graph-agent="profile:mercury"[\s\S]*?<\/button>/.exec(historical)?.[0] || '';
+  check('historical route sidebar retains its recorded status',recordedOwner.includes('Completed') && !recordedOwner.includes('Waiting on a subagent'));
+  Object.assign(ctx.filters('graph'),{mode:'live',board:'',profile:''});
+  data.agents.push({id:'pi:standalone',name:'Independent Pi',kind:'pi',parent:null,status:'running',active:true},
+    {id:'pi:mismatch',name:'Different job session',kind:'pi',parent:job,jobId:'pb-other',status:'running',active:true},
+    {id:'pi:unattested',name:'Unattested session',kind:'pi',parent:job,status:'running',active:true});
+  const independent=renderGraph(ctx);
+  check('standalone, different-job and missing-job-evidence Pi cards are not collapsed',['pi:standalone','pi:mismatch','pi:unattested'].every(id=>canvasNodes(independent).has(id)));
+  // Three genuine children in one owner lane: the third return must travel around
+  // the first two cards, not through their bodies after the mirror is removed.
+  data.agents=data.agents.filter(agent=>!['pi:standalone','pi:mismatch','pi:unattested'].includes(agent.id));
+  data.agents[4]={...data.agents[4],name:'A worker'};
+  data.agents.push({id:'subagent:middle',jobId,name:'B worker',kind:'subagent',parent:job,status:'running',active:true,bound_task:binding},
+    {id:'subagent:last',jobId,name:'C worker',kind:'subagent',parent:job,status:'completed',active:false,bound_task:binding});
+  data.communications.push({id:'third-return',channel:'communication',kind:'result',at,from:'subagent:last',to:mirror,body:'Third child returned',active:false,board:'dept-demo'},
+    {id:'third-out',channel:'communication',kind:'delegation',at,from:mirror,to:'subagent:last',body:'Third child delegated',board:'dept-demo'});
+  const routed=renderGraph(ctx);
+  const rectangles=[...routed.matchAll(/<article[^>]*style="left:([0-9.]+)px;top:([0-9.]+)px" data-graph-node-id="([^"]+)" data-graph-node-kind="([^"]+)"/g)]
+    .map(match=>({x:Number(match[1]),y:Number(match[2]),id:match[3],w:246,h:match[4]==='profile'?176:132}));
+  const drawnPaths=[...routed.matchAll(/<g class="hcc-edge[^>]*data-graph-from="([^"]+)" data-graph-to="([^"]+)"[\s\S]*?<path d="([^"]*)" class="kind-[^"]+"/g)].map(match=>({from:match[1],to:match[2],path:match[3]}));
+  const collisions=[];
+  for(const edge of drawnPaths) {
+    const numbers=edge.path.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi).map(Number);
+    const points=numbers.reduce((out,value,i)=>{if(i%2===0)out.push({x:value,y:numbers[i+1]});return out;},[]);
+    const samples=[];
+    if(edge.path.includes(' C ')) for(let i=0;i<=100;i++) {
+      const t=i/100,p=points;samples.push({x:(1-t)**3*p[0].x+3*(1-t)**2*t*p[1].x+3*(1-t)*t*t*p[2].x+t**3*p[3].x,y:(1-t)**3*p[0].y+3*(1-t)**2*t*p[1].y+3*(1-t)*t*t*p[2].y+t**3*p[3].y});
+    } else for(let j=1;j<points.length;j++) for(let i=0;i<=100;i++) samples.push({x:points[j-1].x+(points[j].x-points[j-1].x)*i/100,y:points[j-1].y+(points[j].y-points[j-1].y)*i/100});
+    for(const point of samples) if(rectangles.some(rect=>Math.abs(point.x-rect.x)<rect.w/2+4-1e-8 && Math.abs(point.y-rect.y)<rect.h/2+4-1e-8)) {collisions.push(`${edge.from}->${edge.to}`);break;}
+  }
+  check('genuine sibling cards do not occlude directed shafts or radius-4 packets',drawnPaths.length===4 && collisions.length===0,collisions.join(', '));
+  const third=drawnPaths.find(edge=>edge.from==='subagent:last' && edge.to===job);
+  check('a blocked child return uses an external gutter',Boolean(third) && third.path.includes(' L '));
+  const packets=[...routed.matchAll(/<circle[^>]*data-packet-index="\d+"[\s\S]*?<animateMotion path="([^"]*)"/g)].map(match=>match[1]);
+  check('detoured packets reuse the exact rendered paths',packets.length===4 && packets.every(path=>drawnPaths.some(edge=>edge.path===path)));
+}
+
 heading('Department resize reflows before the next snapshot');
 {
   const keys=['window','ResizeObserver','requestAnimationFrame','cancelAnimationFrame'];
@@ -849,8 +1045,16 @@ if (!existsSync(snapshotPath)) {
       liveHtml['team.en']?.includes(`${shadowed.lastAction} · Processing context`),
       `agent ${shadowed.name} carries both lastAction and live activity`);
   }
-  check('working state chip renders', liveHtml['team.en']?.includes('>Working<') &&
-    liveHtml['team.ru']?.includes('>В работе<'));
+  // The actual department can be entirely idle between tasks. Exercise both
+  // transitions on the same roster profile, independent of when CI collected it.
+  const rosterProfile = data.agents.find(agent => agent.kind === 'profile');
+  if (rosterProfile) {
+    const renderState = (state, lang) => renderView('team', context({...data,
+      agents:[{...rosterProfile,state}],piAgents:[],runs:[],issues:[]},lang));
+    check('working state chip renders in both languages',
+      renderState('working','en').includes('>Working<') && renderState('working','ru').includes('>В работе<'));
+    check('an idle team has no working chip', !renderState('idle','en').includes('>Working<'));
+  }
   // The team tab is the graph plus the monitor roster, so a name has to be reachable in one
   // of the two; nothing is allowed to disappear with the retired Team page.
   const roster = `${liveHtml['team.en'] || ''}${liveHtml['graph.en'] || ''}`;
@@ -1032,10 +1236,11 @@ if (!existsSync(snapshotPath)) {
       kind: event.kind, actor: event.from, target: event.to,
       text: event.body || event.detail || '', at: event.at, active: false,
     }));
-    const dialog = renderTaskHistory({
+    const historyPayload = {
       task: task ? {id: task.id, title: task.title, status: task.status, assignee: task.assignee, comments: []} : null,
       entries, truncated: false,
-    }, taskCtx, {mode: 'all'});
+    };
+    const dialog = renderTaskHistory(historyPayload, taskCtx, {mode: 'all'});
     const running = renderTaskHistory({task: null, entries, truncated: false}, taskCtx, {mode: 'active'});
     const rows = (markup) => (markup.match(/hcc-message-card/g) || []).length;
     check('the task dialog lists the events it was given', rows(dialog) === entries.length,
@@ -1051,8 +1256,16 @@ if (!existsSync(snapshotPath)) {
       kinds.slice(0, 3).join(' | '));
     check('a node without history says so instead of throwing',
       renderTaskHistory(null, taskCtx, {mode: 'all'}).includes('No task history is available'));
+    // History can include a developer quoting a previous rendering defect.
+    // Keep objects and structural fields intact when checking for fresh coercion.
+    const maskedHistory = maskLeakText(historyPayload);
+    const cleanDialog = renderTaskHistory(maskedHistory, taskCtx, {mode:'all'});
+    const cleanRunning = renderTaskHistory({...maskedHistory,task:null}, taskCtx, {mode:'active'});
     for (const literal of leakLiterals) {
-      check(`the task dialog leaks no ${literal}`, !dialog.includes(literal) && !running.includes(literal));
+      check(`the task dialog leaks no ${literal}`, !cleanDialog.includes(literal) && !cleanRunning.includes(literal));
+    }
+    if (leakLiterals.some(literal => dialog.includes(literal) || running.includes(literal))) {
+      notes.push(`task history contains quoted literals in ${literalPaths(historyPayload).join(', ')}`);
     }
   }
 

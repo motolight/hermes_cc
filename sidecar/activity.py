@@ -51,6 +51,7 @@ Known limits, reported in the source record instead of being hidden:
 """
 
 import ipaddress
+import hashlib
 import json
 import os
 import re
@@ -59,6 +60,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from pi_integration import native_file
 
 from team import (CMDLINE_LIMIT, LEAD_PROFILE, OPEN_PI_STATUSES, PROFILE_NAME, _boot_time,
                   _proc_parent_start, agent_log_age, safe_command)
@@ -396,6 +398,7 @@ class ActivitySources:
     session_ages: object = None  # (cwd, session_id, started_ts, now, session_file) -> dict
     worker_roster: object = None  # (hermes_home, profiles, homes) -> {profile: pids}
     profile_log_age: object = None  # (profile, now) -> seconds or None
+    child_process_session: object = None  # (pid, expected_start, deadline) -> private session identity or None
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -415,6 +418,7 @@ class ActivitySources:
                 sessions, cwd, session_id, started, now, session_file)) if sessions else None,
             worker_roster=roster_by_profile,
             profile_log_age=lambda profile, now: agent_log_age(hermes_home, profile, now),
+            child_process_session=read_child_process_session,
         )
 
 
@@ -491,13 +495,48 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
             own["runner.log"] = runner_age
         jobs.append({"record": record, "facts": facts, "roots": roots, "own": own,
                      "children": evidence.get("children") or {},
-                     "names": evidence.get("names") or {}})
+                     "names": evidence.get("names") or {}, "child_sessions": evidence.get("child_sessions") or [],
+                     "child_session_files": evidence.get("child_session_files") or [],
+                     "child_sessions_limited": bool(evidence.get("child_sessions_limited"))})
+    child_evidence_deadline = time.monotonic() + 0.25
+    child_evidence_cache = {}
+    pending_jobs = {node.get("jobId") for node in agents if node.get("kind") == "subagent"
+                    and node.get("call_pending") and node.get("task_fingerprint")}
     for item in jobs:
         item["record"]["activity"] = classify_node(
             tree=tree, root_pids=item["roots"], children=children, streams=streams,
             endpoint=endpoint, vllm=vllm, jsonl_ages=item["own"], child_jsonl_ages=item["children"],
             subagent_names=item["names"], fallback_ts=_job_progress(item["facts"]), job=item["facts"],
             fresh_s=fresh_s, stall_s=stall_s, now=epoch, own_pi=ANY_PI, budget={"total": 0})
+        if item["facts"].get("open") and item["record"].get("job_id") in pending_jobs:
+            complete = not item["child_sessions_limited"]
+            for path in item.get("child_session_files") or ():
+                if time.monotonic() >= child_evidence_deadline or len(child_evidence_cache) >= 64:
+                    missing.append("Subagent task matching reached its 4 MiB / 250 ms read budget")
+                    complete = False
+                    break
+                if path not in child_evidence_cache:
+                    child_evidence_cache[path] = subagent_session_evidence(path)
+                evidence = child_evidence_cache[path]
+                if evidence is not None:
+                    item["child_sessions"].append(evidence)
+                else:
+                    complete = False
+            if not complete:
+                item["child_sessions"] = []
+        # Process ownership stays private. The public nested taxonomy retains its
+        # original seven fields; the matcher receives the verified scope separately.
+        _, child_pids = _scope(tree, children, item["roots"], ANY_PI)
+        process_evidence = {f"pid:{pid}": {"pid": pid, "alive": True,
+                            "started_at": utc(_start_of(tree, pid)), "sibling_count": len(child_pids)}
+                            for pid in child_pids[:MAX_CHILDREN]}
+        if (len(child_pids) == 1 and item["facts"].get("open")
+                and item["record"].get("job_id") in pending_jobs and time.monotonic() < child_evidence_deadline):
+            pid = child_pids[0]
+            process_evidence[f"pid:{pid}"]["session_identity"] = _call(
+                sources.child_process_session, pid, _start_of(tree, pid), child_evidence_deadline, default=None)
+        correlate_subagent_activity(agents, item["record"], item["child_sessions"],
+                                    process_evidence=process_evidence, deadline=child_evidence_deadline)
 
     by_profile = {}
     for item in jobs:
@@ -518,7 +557,8 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
 
     if tracker is not None:
         keys = set()
-        for record in [*pi_jobs, *(node for node in agents if node.get("kind") == "profile")]:
+        for record in [*pi_jobs, *(node for node in agents if node.get("kind") == "profile"
+                                  or (node.get("kind") == "subagent" and node.get("process_evidence")))]:
             key = (f"profile:{record['profile']}" if record.get("kind") == "profile" and record.get("profile")
                    else record.get("id") or f"pi_job:{record.get('job_id')}")
             if isinstance(record.get("activity"), dict):
@@ -816,7 +856,8 @@ def session_ages(sessions_root, cwd, session_id=None, started_ts=None, now=None,
     """
     now = time.time() if now is None else now
     root = Path(sessions_root) if sessions_root else None
-    own, children, names = {}, {}, {}
+    own, children, names, child_session_files = {}, {}, {}, []
+    child_sessions_limited = False
     exact = None
     if root is not None and session_file:
         path = Path(session_file)
@@ -853,12 +894,196 @@ def session_ages(sessions_root, cwd, session_id=None, started_ts=None, now=None,
         window = (started_ts - SESSION_WINDOW_S) if started_ts is not None else None
         fresh = [path for path in _jsonl_files(nested)
                  if window is None or _mtime(path) >= window]
+        child_sessions_limited = len(fresh) > MAX_SESSION_FILES
         for path in fresh[:MAX_SESSION_FILES]:
             age = file_age(path, now)
             if age is not None:
                 children[path.name] = age
             names[_session_name(path) or path.name] = age
-    return {"own": own, "children": children, "names": names}
+            child_session_files.append(path)
+    return {"own": own, "children": children, "names": names, "child_session_files": child_session_files,
+            "child_sessions_limited": child_sessions_limited}
+
+
+def subagent_session_evidence(path):
+    """Private bounded evidence: session header and first explicit user task, never output."""
+    try:
+        with native_file(path.parent, path.name) as stream:
+            head = stream.read(64 * 1024)
+        lines = head.splitlines()
+        if not lines:
+            return None
+        header = json.loads(lines[0])
+        if not isinstance(header, dict) or header.get("type") != "session":
+            return None
+        session_id, started = label(header.get("id")), timestamp(header.get("timestamp"))
+        if session_id is None or started is None:
+            return None
+        for line in lines[1:]:
+            row = json.loads(line)
+            message = row.get("message") if isinstance(row, dict) else None
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            text = content if isinstance(content, str) else "\n".join(
+                part["text"] for part in content if isinstance(part, dict)
+                and part.get("type") == "text" and isinstance(part.get("text"), str)) if isinstance(content, list) else ""
+            if not text or len(text) > 18 * 1024:
+                return None
+            return {"session_id": session_id, "started_at": started, "first_user_text": text,
+                    "session_path": str(path.resolve())}
+    except (OSError, ValueError, RecursionError):
+        return None
+    return None
+
+
+def read_child_process_session(pid, expected_start, deadline):
+    """Read this live child's --session or open transcript FD; never infer from task/time.
+
+    The process tree's display cmdline is truncated and has lost argv boundaries.
+    Re-read bounded NUL argv and at most 64 FD symlink targets, rejecting repeated
+    options or PID reuse. No FD contents, environment, prompts or raw argv escape.
+    """
+    if type(pid) is not int or not 1 <= pid < 2 ** 31 or expected_start is None or time.monotonic() >= deadline:
+        return None
+    try:
+        btime, hertz = _boot_time()
+        before = _proc_parent_start(pid, btime, hertz)[1]
+        if before is None or abs(before - expected_start) > 0.0001:
+            return None
+        root = Path("/proc") / str(pid)
+        raw = bounded_read(root / "cmdline", 16 * 1024)
+        if not raw.endswith(b"\0"):
+            return None
+        argv = [part.decode("utf-8", "strict") for part in raw[:-1].split(b"\0")]
+        if not argv or not _is_pi(" ".join(argv[:3])):
+            return None
+        values = []
+        for index, value in enumerate(argv[1:], 1):
+            if value == "--":
+                break
+            if value == "--session":
+                if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
+                    return None
+                values.append(argv[index + 1])
+            elif value.startswith("--session="):
+                values.append(value[len("--session="):])
+        if len(values) > 1 or (values and (not values[0] or len(values[0]) > 4096)):
+            return None
+        identity = {}
+        if values:
+            value = values[0]
+            if "/" in value or "\\" in value or value.endswith(".jsonl"):
+                path = Path(value)
+                if not path.is_absolute():
+                    path = Path(os.readlink(root / "cwd")) / path
+                identity["session_path"] = str(path.resolve())
+            else:
+                identifier = label(value)
+                if identifier is None:
+                    return None
+                identity["session_id"] = identifier
+        paths, complete = set(), True
+        try:
+            with os.scandir(root / "fd") as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 64 or time.monotonic() >= deadline:
+                        complete = False
+                        break
+                    try:
+                        target = os.readlink(root / "fd" / entry.name)
+                    except OSError:
+                        complete = False
+                        continue
+                    if len(target) <= 4096 and target.endswith(".jsonl") and Path(target).is_absolute():
+                        paths.add(str(Path(target).resolve()))
+        except OSError:
+            complete = False
+        identity.update(fd_paths=sorted(paths), fd_complete=complete)
+        after = _proc_parent_start(pid, btime, hertz)[1]
+        return identity if after == before and time.monotonic() < deadline else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def process_session_matches(identity, session):
+    """An explicit process session must equal this transcript, never a nearby one."""
+    identity = _mapping(identity)
+    explicit = False
+    if identity.get("session_id") is not None:
+        if identity["session_id"] != session.get("session_id"):
+            return False
+        explicit = True
+    if identity.get("session_path") is not None:
+        if identity["session_path"] != session.get("session_path"):
+            return False
+        explicit = True
+    paths = identity.get("fd_paths") or []
+    if paths and (len(paths) != 1 or paths[0] != session.get("session_path")):
+        return False  # Observed FD conflict is never overridden by argv or task text.
+    return explicit or bool(identity.get("fd_complete") and len(paths) == 1)
+
+
+def correlate_subagent_activity(agents, job, sessions, *, process_evidence=None, deadline=None):
+    """Bind a unique exact task to the sole live child with direct session proof.
+
+    Timestamp proximity is only a consistency check. It cannot identify a call:
+    Identity requires the PID's explicit session argument or open transcript FD,
+    its complete task hash inside the first user turn, the same parent session,
+    and unique call/session/process evidence.
+    """
+    for node in agents:
+        if (node.get("jobId") == job.get("job_id")
+                and _mapping(node.get("process_evidence")).get("match") == "unique_exact_task_and_job_child"):
+            node.pop("process_evidence", None)
+            node.update(active=False, activity=None)
+            if node.get("call_pending"):
+                node.update(status="unknown", state="unknown")
+    if not job.get("open") or not job.get("session"):
+        return
+    nested = _mapping(job.get("activity")).get("nested") or []
+    if len(nested) != 1:
+        return
+    process = nested[0]
+    proof = _mapping(_mapping(process_evidence).get(process.get("id")))
+    process_start = timestamp(proof.get("started_at"))
+    if proof.get("alive") is not True or proof.get("sibling_count") != 1 or process_start is None:
+        return
+    matches = []
+    deadline = min(deadline, time.monotonic() + 0.05) if deadline is not None else time.monotonic() + 0.05
+    for node in agents:
+        if (node.get("kind") != "subagent" or node.get("jobId") != job.get("job_id")
+                or node.get("session") != job.get("session") or node.get("call_pending") is not True):
+            continue
+        fingerprint = _mapping(node.get("task_fingerprint"))
+        size, digest = fingerprint.get("chars"), fingerprint.get("sha256")
+        call_start = timestamp(node.get("startedAt"))
+        if (type(size) is not int or not 32 <= size <= 16 * 1024 or not isinstance(digest, str)
+                or call_start is None or fingerprint.get("pending_matches", 1) != 1):
+            continue
+        for session in sessions or ():
+            if not process_session_matches(proof.get("session_identity"), session):
+                continue
+            session_start = timestamp(session.get("started_at"))
+            text = session.get("first_user_text")
+            if (session_start is None or abs(process_start - session_start) > 5
+                    or not -1 <= session_start - call_start <= 30 or not isinstance(text, str)
+                    or not 0 <= len(text) - size <= 1024):
+                continue
+            for offset in range(len(text) - size + 1):
+                if time.monotonic() >= deadline:
+                    return  # Uniqueness was not established within the matching budget.
+                if hashlib.sha256(text[offset:offset + size].encode("utf-8")).hexdigest() == digest:
+                    matches.append((node, session))
+                    break
+    if len(matches) != 1:
+        return
+    node, session = matches[0]
+    node.update(active=True, status="running", state="working",
+                activity={key: process.get(key) for key in ("state", "detail", "since_ts", "last_progress_ts", "nested")},
+                process_evidence={"pid": proof.get("pid"), "started_at": proof["started_at"],
+                                  "job_id": job["job_id"], "session_id": session["session_id"],
+                                  "match": "unique_exact_task_and_job_child"})
 
 
 # Internals.
@@ -1010,7 +1235,8 @@ def _nested_nodes(nested, *, tree, children, streams, endpoint, vllm, child_json
             vllm=vllm, jsonl_ages=child_jsonl_ages, fallback_ts=(), job=None, fresh_s=fresh_s,
             stall_s=stall_s, now=now, depth=depth + 1, own_pi=NO_PI, budget=budget)
         name = single_name if index == 0 else None
-        entries.append(_nested_entry(f"pid:{pid}", name, child))
+        entry = _nested_entry(f"pid:{pid}", name, child)
+        entries.append(entry)
     room = delegated[:max(0, MAX_CHILDREN - len(entries))]
     for record in room:
         activity = record.get("activity") if isinstance(record, dict) else None

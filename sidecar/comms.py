@@ -15,7 +15,7 @@ from pathlib import Path
 from kanban import board_registry
 from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs
 from safe_text import display_text
-from team import KANBAN_REF, PROFILE_NAME, BIND_REF, DELEGATION_BIND
+from team import KANBAN_REF, PROFILE_NAME, BIND_REF, DELEGATION_BIND, explicit_comment_recipient
 from telemetry import label, open_db, source, sqlite_columns, timestamp, utc
 
 WINDOW_SECONDS = 7 * 86400
@@ -67,12 +67,17 @@ def mention(body):
     return None
 
 
-def comment_recipient(body):
+def comment_recipient(body, author=None):
     """Only a structured job binding or an explicit mention establishes a receiver."""
     text = body.strip() if isinstance(body, str) else ""
+    found = BIND_REF.match(text)
+    if found and DELEGATION_BIND.match(text):
+        return f"pi_job:{found[1]}"
+    routed, recipient = explicit_comment_recipient(body, author)
+    if routed:
+        return recipient
     if BIND_PREFIX.match(text):
-        found = BIND_REF.match(text)
-        return f"pi_job:{found[1]}" if found and DELEGATION_BIND.match(text) else None
+        return None
     return mention(text)
 
 
@@ -117,7 +122,7 @@ def comment_events(rows, board):
             "kind": kind,
             "at": at,
             "from": author,
-            "to": comment_recipient(raw),
+            "to": comment_recipient(raw, author),
             "body": comment_body(raw),
             "title": TITLES[kind],
             "thread": reference,

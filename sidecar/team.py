@@ -84,6 +84,9 @@ KANBAN_REF = re.compile(r"\[kanban:([A-Za-z0-9._-]{1,64})/([A-Za-z0-9._-]{1,96})
 # job id inside a comment about another job never attributes that job.
 BIND_REF = re.compile(r"^\[bind\s+\S+\s+([A-Za-z0-9][A-Za-z0-9._:-]{7,})(?=\s|\])")
 DELEGATION_BIND = re.compile(r"^\[bind\s+(?:делегирован|delegate(?:d)?)\s+", re.IGNORECASE)
+COMMENT_ROUTE = re.compile(r"^@([A-Za-z0-9][A-Za-z0-9._-]{0,63})[ \t]*(?:→|->)[ \t]*"
+                           r"@([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=$|[\s:;,!?])")
+COMMENT_ROUTE_ARROW = re.compile(r"(?:→|->)[ \t]*@")
 ROUTED_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,79}\Z")
 PATH_CANDIDATE = re.compile(r"/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+")
 
@@ -272,29 +275,82 @@ def _routed(value):
     return None
 
 
+def job_timing(doc, now):
+    """Separate queue admission from execution, preserving the first run boundary.
+
+    A turn can be created while queued. Queue/runner launch timestamps identify
+    execution; on rework they describe the latest round and must not overwrite an
+    earlier completed round's start. Run remains the job's elapsed run window,
+    not an invented sum of CPU time across turns.
+    """
+    queue, last_run = _mapping(doc.get("queue")), _mapping(doc.get("last_run"))
+    turns = [turn for turn in (doc.get("turns") if isinstance(doc.get("turns"), list) else [])
+             if isinstance(turn, dict)]
+    created = _epoch(doc.get("created_at"))
+    queued_at, queue_started = _epoch(queue.get("queued_at")), _epoch(queue.get("started_at"))
+    status = label(doc.get("status")) or "unknown"
+    open_job = status in OPEN_PI_STATUSES
+    queued = status == "queued" or (open_job and queue.get("state") in {"queued", "waiting"})
+    first = turns[0] if turns else {}
+    first_end = _epoch(first.get("finished_at"))
+    if first_end is None and len(turns) > 1:
+        first_end = _epoch(turns[1].get("started_at"))
+    if first_end is None and len(turns) <= 1:
+        first_end = _epoch(doc.get("finished_at"))
+
+    def in_first_run(value):
+        return value is not None and (created is None or value >= created) and (first_end is None or value <= first_end)
+
+    initial_queue = queued_at is not None and (first_end is None or queued_at <= first_end)
+    explicit_start = _epoch(doc.get("started_at"))
+    if not in_first_run(explicit_start) or (initial_queue and explicit_start <= queued_at):
+        explicit_start = None
+    launches = [value for value in (explicit_start, queue_started, _epoch(last_run.get("started_at")))
+                if in_first_run(value)]
+    if queued and first_end is None:
+        started = None
+    elif launches:
+        started = launches[0]
+    else:
+        started = None
+        if not initial_queue:
+            candidate = _epoch(first.get("started_at"))
+            started = candidate if in_first_run(candidate) else None
+    finished = _epoch(doc.get("finished_at"))
+    if finished is None and turns:
+        finished = _epoch(turns[-1].get("finished_at"))
+    run_end = finished
+    if queued:
+        # A requeued job may have earlier work, but queue time is not new execution.
+        run_end = next((_epoch(turn.get("finished_at")) for turn in reversed(turns)
+                        if _epoch(turn.get("finished_at")) is not None), None)
+    elif run_end is None:
+        run_end = now if open_job else _epoch(doc.get("updated_at"))
+    queue_end = now if queued else queue_started
+    if queue_end is None and queued_at is not None:
+        current_launch = _epoch(last_run.get("started_at"))
+        if current_launch is not None and current_launch >= queued_at:
+            queue_end = current_launch
+
+    def span(start, end):
+        return _span(start, end) if start is not None and end is not None and end >= start else None
+
+    return {"created": created, "started": started, "finished": finished,
+            "durations": {"queue": span(queued_at, queue_end),
+                          "wait": span(created, started if started is not None else now if queued else None),
+                          "run": span(started, run_end)}}
+
+
 def parse_job(name, doc, now):
     """Project one raw job.json onto the compact pi_jobs[] contract."""
     origin, queue = _mapping(doc.get("origin")), _mapping(doc.get("queue"))
     wake, delivery = _mapping(doc.get("wake")), _mapping(doc.get("delivery"))
     watchdog = _mapping(doc.get("watchdog"))
     status = label(doc.get("status")) or "unknown"
-    created, started = _epoch(doc.get("created_at")), _epoch(doc.get("started_at"))
-    finished, updated = _epoch(doc.get("finished_at")), _epoch(doc.get("updated_at"))
-    queued_at, queue_started = _epoch(queue.get("queued_at")), _epoch(queue.get("started_at"))
-    turns = [turn for turn in (doc.get("turns") if isinstance(doc.get("turns"), list) else [])
-             if isinstance(turn, dict)]
-    if turns:
-        started = started or _epoch(turns[0].get("started_at"))
-        finished = finished or _epoch(turns[-1].get("finished_at"))
-    run_start = started or queue_started or created
+    timing = job_timing(doc, now)
+    created, started, finished = (timing[key] for key in ("created", "started", "finished"))
+    updated = _epoch(doc.get("updated_at"))
     open_job = status in OPEN_PI_STATUSES
-    run_end = finished
-    if run_end is None and not open_job:
-        run_end = updated
-    if run_end is None and open_job and run_start is not None:
-        run_end = now  # live elapsed time for still-open jobs
-    if run_end is not None and run_start is not None and run_end < run_start:
-        run_start, run_end = run_end, run_start
     match = next((found for key in ("task", "task_preview")
                   if isinstance(doc.get(key), str) and (found := KANBAN_REF.search(doc[key]))), None)
     profile = label(origin.get("profile"))
@@ -318,8 +374,7 @@ def parse_job(name, doc, now):
         "started_at": utc(started),
         "finished_at": utc(finished),
         "updated_at": utc(updated),
-        "durations": {"queue": _span(queued_at, queue_started), "wait": _span(created, queue_started),
-                      "run": _span(run_start, run_end)},
+        "durations": timing["durations"],
         "wake_routed": _routed(wake.get("routed")),
         "wake_delivered": bool(wake.get("delivered")),
         "wake_at": utc(_epoch(wake.get("at")) or _epoch(delivery.get("at"))),
@@ -427,6 +482,37 @@ def _mention(body):
     """The profile a comment body addresses, if it names one."""
     match = MENTION.search(body if isinstance(body, str) else "")
     return _profile_name(match.group(1).rstrip(".,;:!?") if match else None)
+
+
+def explicit_comment_recipient(body, author):
+    """Return (route syntax present, proven recipient) for an author-written header.
+
+    A header may follow one native bind line. Other prose, quotations, code blocks
+    or multiple arrow routes are not evidence of this comment's recipient. Keeping
+    the syntax flag prevents a rejected route falling back to its first @mention.
+    """
+    text = body if isinstance(body, str) else ""
+    arrows = list(COMMENT_ROUTE_ARROW.finditer(text))
+    if not arrows:
+        return False, None
+    if len(arrows) != 1 or _profile_name(author) is None:
+        return True, None
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and BIND_REF.match(lines[0].strip()):
+        lines.pop(0)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    header = lines[0] if lines else ""
+    # Markdown's four-space indent is a code block, not an addressing header.
+    if header.startswith("\t") or len(header) - len(header.lstrip(" ")) >= 4:
+        return True, None
+    route = COMMENT_ROUTE.match(header.lstrip(" "))
+    if not route or route[1] != author:
+        return True, None
+    target = _profile_name(route[2].rstrip("."))
+    return True, target if target and target != author else None
 
 
 def _delegator(task):
@@ -603,9 +689,11 @@ def graph_edges(tasks, pi_jobs, events=(), profiles=None, epoch=None):
                 add(author, card, "task", active=open_card,
                     at=comment.get("ts") or when, task_id=task_id,
                     detail=f"bound for={assignee or 'unassigned'}")
-            # Only a comment that names somebody speaks to a person; a bind comment is
-            # a transfer of the card, which the task edge above already draws.
-            target = None if body.lstrip().lower().startswith("[bind") else _mention(body)
+            # A native delegation stays a job route; a reply can explicitly address
+            # a colleague after its bind-result header, without another event.
+            routed, recipient = explicit_comment_recipient(body, author)
+            target = (None if DELEGATION_BIND.match(body.strip()) else recipient if routed else
+                      None if body.lstrip().lower().startswith("[bind") else _mention(body))
             if target is None or not drawable(author) or not drawable(target):
                 continue
             at = _epoch(comment.get("ts"))
@@ -763,6 +851,9 @@ def subagent_node(node, parent, epoch):
              "jobId": node.get("jobId") if isinstance(node.get("jobId"), str) else None,
              "startedAt": node.get("startedAt"), "updatedAt": node.get("updatedAt"),
              "active": bool(node.get("active")), "activity": _mapping(node.get("activity")) or None}
+    for key in ("observed", "call_id", "call_pending", "current_call", "task_fingerprint", "process_evidence"):
+        if key in node:
+            child[key] = node[key]
     stamp_lifecycle(child, epoch)
     return child
 
@@ -916,7 +1007,7 @@ def settle_parents(agents):
             for node in agents]
 
 
-def sync_activity(agents, pi_jobs, epoch=None):
+def sync_activity(agents, pi_jobs, epoch=None, edges=None):
     """Refresh the state ages after the activity pass has stamped its evidence.
 
     The activity collector writes ``activity`` onto the jobs list and the profile
@@ -939,6 +1030,11 @@ def sync_activity(agents, pi_jobs, epoch=None):
             # processing_context, they cannot be inferred from agent.log recency alone.
             node["state"] = "working"
         stamp_lifecycle(node, epoch)
+    by_id = {node.get("id"): node for node in agents if node.get("kind") == "subagent"}
+    for edge in edges or ():
+        child = by_id.get(edge.get("to"))
+        if child is not None and edge.get("kind") == "delegate":
+            edge["active"] = bool(child.get("active"))
 
 
 def endpoint_profile(value):

@@ -28,7 +28,7 @@ from comms import comment_body, comment_kind, comment_recipient, correlate_pi_ev
 from kanban import BOARD_SLUG, _at, _detail_json, _detail_text, _task_label, board_registry
 from pi_integration import MAX_JOB_BYTES, bounded_json, enumerate_jobs, attach_transcripts, bridge_node
 from safe_text import display_text
-from team import KANBAN_REF, OPEN_PI_STATUSES, PROFILE_NAME, parse_job
+from team import KANBAN_REF, OPEN_PI_STATUSES, PROFILE_NAME, parse_job, job_timing
 from telemetry import SECRET_LIKE as _SECRET, label, open_db, timestamp, utc
 
 # Entry text limits, mirroring the card-detail limits the text came from.
@@ -167,7 +167,7 @@ def _entry_from_comment(row, *, card, assignee, card_open, now):
     if kind == "result":
         # A callback's value is the artifact it points at; keep the path, drop the prose.
         text = _detail_text(raw)
-    result = entry(at, kind, actor=author, target=comment_recipient(raw),
+    result = entry(at, kind, actor=author, target=comment_recipient(raw, author),
                  text=text, source="kanban",
                  active=0 <= now - epoch <= MESSAGE_ACTIVE_WINDOW_S,
                  ref=f"{card}#c{ident}")
@@ -220,9 +220,9 @@ def _job_entries(doc, *, now):
     actor = _profile(origin.get("profile"))
     status = label(doc.get("status")) or "unknown"
     open_job = status in OPEN_PI_STATUSES
-    created = timestamp(doc.get("created_at")) or timestamp(queue.get("queued_at"))
-    started = timestamp(queue.get("started_at")) or timestamp(doc.get("started_at"))
-    finished = timestamp(doc.get("finished_at"))
+    timing = job_timing(doc, now)
+    created = timing["created"] if timing["created"] is not None else timestamp(queue.get("queued_at"))
+    started, finished = timing["started"], timing["finished"]
     updated = timestamp(doc.get("updated_at"))
     entries = []
 

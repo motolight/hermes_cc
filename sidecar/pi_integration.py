@@ -1,6 +1,7 @@
 """Read native Pi Bridge jobs and Open Agents tool lifecycles without invoking either service."""
 
 import ipaddress
+import hashlib
 import json
 import os
 import re
@@ -287,6 +288,14 @@ def open_agent_runs(node, entries, uncertain, limits, owns_call):
 
     nodes, links, events = [], [], []
     parent_started = timestamp(node["startedAt"])
+    pending_task_counts = defaultdict(int)
+    for pending_id, candidates in calls.items():
+        if results[pending_id]:
+            continue
+        for _, call_started, arguments in candidates:
+            raw_task = arguments.get("task")
+            if isinstance(raw_task, str) and 32 <= len(raw_task) <= 16 * 1024 and owns_call(call_started):
+                pending_task_counts[hashlib.sha256(raw_task.encode("utf-8")).hexdigest()] += 1
     for call_id in list(calls)[-MAX_OPEN_AGENTS:]:
         if len(calls[call_id]) != 1 or len(results[call_id]) > 1:
             limits.add("Ambiguous Open Agents tool-call IDs were omitted.")
@@ -302,16 +311,24 @@ def open_agent_runs(node, entries, uncertain, limits, owns_call):
         result = matching[2] if matching else {}
         details = record(result.get("details"))
         ended = matching[1] if matching else None
-        pending = (not matching and not uncertain and node["status"] == "running" and order == latest_turn
-                   and started is not None and (parent_started is None or started >= parent_started - 5))
+        current_call = (not matching and order == latest_turn and started is not None
+                        and (parent_started is None or started >= parent_started - 5))
         failed = result.get("isError") is True or details.get("isError") is True or (
             type(details.get("exitCode")) is int and details["exitCode"] != 0
         )
-        state = "failed" if matching and failed else "completed" if matching else "waiting" if pending else "unknown"
+        standalone_pending = bool(not node.get("jobId") and current_call and not uncertain and node["status"] == "running")
+        state = "failed" if matching and failed else "completed" if matching else "waiting" if standalone_pending else "unknown"
         child = agent(None, f"{node['id']}:{call_id}", kind="subagent", name=name,
                       role="Open Agents", model=model_name(details.get("model")), status=state,
                       project=node["project"], session=node["session"], started_at=started, updated_at=ended or started)
-        child.update(source="pi", profile=node["profile"], active=pending,
+        raw_task = args.get("task")
+        fingerprint = ({"sha256": hashlib.sha256(raw_task.encode("utf-8")).hexdigest(), "chars": len(raw_task)}
+                       if isinstance(raw_task, str) and 32 <= len(raw_task) <= 16 * 1024 else None)
+        if fingerprint is not None:
+            fingerprint["pending_matches"] = pending_task_counts[fingerprint["sha256"]]
+        child.update(source="pi", profile=node["profile"], active=standalone_pending,
+                     observed=True, call_id=label(call_id), call_pending=not bool(matching),
+                     current_call=bool(current_call), task_fingerprint=fingerprint,
                      task=display_text(args.get("task"), 240, single_line=True),
                      # Which Pi job ran this subagent is a fact of the transcript, not a
                      # side effect of usage numbers: a completed subagent whose result

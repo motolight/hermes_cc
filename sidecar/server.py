@@ -554,7 +554,9 @@ class Snapshot:
             sources.append(activity)
         # The activity pass ran after the team graph was assembled, so the ages the
         # graph reports are recomputed against its evidence now that it exists.
-        team.sync_activity(agents, team_data["pi_jobs"], epoch)
+        team.sync_activity(agents, team_data["pi_jobs"], epoch, edges=team_data["edges"])
+        for node in [*agents, *runs]:
+            node.pop("task_fingerprint", None)
         correlate_pi_events(communications, team_data["pi_jobs"])
         comms_events = team_communications(comms_events, team_data["pi_jobs"], agents, epoch)
         # A preview of each recently active card's chronology, so opening a card on the
