@@ -496,7 +496,7 @@ def test_silence_overlay_overrides_a_positive_rule():
     # ... and a stall is never inferred for an executor with no progress evidence at all.
     blind = classify(TREE, [100], job=facts(activity_age=None), streams=[stream(101)],
                      jsonl_ages={})
-    assert blind["state"] == "generating" and blind["last_progress_ts"] is None
+    assert blind["state"] == "processing_context" and blind["last_progress_ts"] is None
 
 
 def test_honest_unknowns_for_closed_jobs_and_missing_processes():
@@ -636,7 +636,9 @@ def test_collect_activity_degrades_instead_of_raising_when_nothing_is_readable(t
     assert any("vLLM metrics" in item for item in entry["missing"])
     assert len(entry["missing"]) <= 6
     assert jobs[0]["activity"]["state"] == "unknown"
-    assert agents[0]["activity"]["state"] == "unknown"
+    # The job record still proves who delegated it even when its process is unreadable.
+    assert agents[0]["activity"]["state"] == "waiting_subagent"
+    assert agents[0]["activity"]["nested"][0]["state"] == "unknown"
 
 
 def test_collect_activity_reports_the_proc_net_fallback(tmp_path):
@@ -652,7 +654,8 @@ def test_collect_activity_reports_the_proc_net_fallback(tmp_path):
                                                   fallback_streams=lambda pids: unattributed))
     assert entry["status"] == "partial"
     assert any("/proc/net" in item for item in entry["missing"])
-    assert jobs[0]["activity"]["state"] == "generating"   # ownership survived the fallback
+    # The socket is owned, but this sample has no bytes or active inference gauge.
+    assert jobs[0]["activity"]["state"] == "processing_context"
 
 
 def test_ss_records_without_owners_fall_back_to_proc_net_owners(tmp_path):
@@ -664,7 +667,7 @@ def test_ss_records_without_owners_fall_back_to_proc_net_owners(tmp_path):
                              sources=fake_sources(streams=lambda: [orphaned],
                                                   fallback_streams=lambda pids: owned))
     assert jobs[0]["activity"]["state"] == "generating"
-    assert jobs[0]["activity"]["detail"].startswith("inference stream 10.0.0.5:8000")
+    assert jobs[0]["activity"]["detail"] == "inference endpoint 10.0.0.5:8000; recent session progress"
     assert any("/proc/net fallback" in item for item in entry["missing"])
 
 

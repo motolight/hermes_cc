@@ -502,7 +502,7 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
     by_profile = {}
     for item in jobs:
         name = item["facts"].get("profile") or label(item["record"].get("profile"))
-        if name and item["record"].get("open", True):
+        if name and item["record"].get("open"):
             by_profile.setdefault(name, []).append(item["record"])
     for node in agents or ():
         if not isinstance(node, dict) or node.get("kind") != "profile":
@@ -519,7 +519,8 @@ def collect_activity(config, pi_jobs, agents, vllm_metrics, epoch, sources=None,
     if tracker is not None:
         keys = set()
         for record in [*pi_jobs, *(node for node in agents if node.get("kind") == "profile")]:
-            key = record.get("id") or f"pi_job:{record.get('job_id')}"
+            key = (f"profile:{record['profile']}" if record.get("kind") == "profile" and record.get("profile")
+                   else record.get("id") or f"pi_job:{record.get('job_id')}")
             if isinstance(record.get("activity"), dict):
                 tracker.stamp(key, record["activity"], epoch)
                 keys.add(key)
