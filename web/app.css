@@ -332,6 +332,9 @@ h1, h2, h3, p { margin: 0; }
 .hcc-selected-meta > div { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; min-width: 0; }
 .hcc-selected-meta dt { color: var(--dim); font-size: 11px; flex: none; }
 .hcc-selected-meta dd { margin: 0; text-align: end; font-size: 11px; overflow-wrap: anywhere; }
+.hcc-dialog-body .hcc-selected-meta { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.hcc-dialog-body .hcc-selected-meta > div { display: grid; grid-template-columns: minmax(0, 31%) minmax(0, 1fr); gap: 12px; }
+.hcc-dialog-body .hcc-selected-meta dd { text-align: start; font-size: 12px; }
 .hcc-graph-side .hcc-quiet-button { width: 100%; font-size: 11px; }
 .hcc-agent-rows { display: grid; padding: 4px 7px 8px; }
 .hcc-agent-row { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; text-align: left; padding: 8px 4px; }
