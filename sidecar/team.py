@@ -203,10 +203,12 @@ def derive_state(*, has_active_session=False, log_age_s=None, stall_s=900, has_o
     """idle|working|waiting_pi|blocked|stalled|unknown per the observability contract."""
     if has_active_session:
         return "working"
-    if log_age_s is not None and log_age_s <= stall_s:
-        return "working"
     if has_open_pi_job:
         return "waiting_pi"
+    # A completion or shutdown also writes agent.log. Its recent mtime proves
+    # past progress, not an open turn; only ongoing assigned work corroborates it.
+    if has_running_card and log_age_s is not None and log_age_s <= stall_s:
+        return "working"
     if has_blocked_card:
         return "blocked"
     if has_running_card:
@@ -223,6 +225,16 @@ def node_state(node):
     if status in NODE_IDLE_STATES:
         return "idle" if status != "unknown" else "unknown"
     return "unknown"
+
+
+def active_hermes_executor(node):
+    """Honor verified Hermes sessions/workers in both raw and classified shapes."""
+    if node.get("kind") == "hermes":
+        return node.get("active") is not False and node_state(node) == "working"
+    return (node.get("kind") in {"executor", "session", "worker", "delegation"}
+            and node.get("active") is True and node.get("source") != "pi"
+            and node.get("role") != "Pi Bridge" and not node.get("jobId")
+            and node_state(node) == "working")
 
 
 def extract_artifacts(text):
@@ -921,6 +933,11 @@ def sync_activity(agents, pi_jobs, epoch=None):
         if node is not None:
             node["activity"] = _mapping(job.get("activity")) or None
     for node in agents:
+        if node.get("kind") == "profile" and _mapping(node.get("activity")).get("state") in {
+                "generating", "executing_command"}:
+            # These activity states require a live attributed process/socket; unlike
+            # processing_context, they cannot be inferred from agent.log recency alone.
+            node["state"] = "working"
         stamp_lifecycle(node, epoch)
 
 
@@ -1259,7 +1276,7 @@ def collect_team(config, tasks, agents, runs, usage, events, epoch):
         slot["blocked"] |= task.get("status") == "blocked"
         slot["running"] |= task.get("status") == "running"
     active_profiles = {node.get("profile") for node in agents
-                       if node.get("kind") == "hermes" and node_state(node) == "working"}
+                       if active_hermes_executor(node)}
     open_by_profile = {}
     for job in pi_jobs:
         if job.get("open") and job.get("profile"):

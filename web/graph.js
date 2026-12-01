@@ -122,6 +122,39 @@ const STAGE = {min: 420, max: 2600, pad: 24};
 // first paint has nothing to measure and assumes a full-width card on a normal window.
 let stageWidth = 900;
 
+function departmentColumns(width, owners) {
+  const available = typeof window === 'undefined' ? width : Math.min(width, window.innerWidth - 48);
+  return Math.min(available >= 720 ? 3 : available >= 500 ? 2 : 1, Math.max(1, owners));
+}
+
+// Rebuild the world on a column breakpoint, not just its transform. DOM changes
+// run on the next animation frame, outside the ResizeObserver delivery cycle.
+export function observeGraphResize(stage, {columns, owners, onReflow, onFit}) {
+  let frame = null;
+  let observedWidth = null;
+  let disposed = false;
+  const observer = new ResizeObserver(() => {
+    const width = stage.clientWidth;
+    if (disposed || !width || width === observedWidth) return;
+    observedWidth = width;
+    stageWidth = width;
+    if (frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      if (disposed) return;
+      stageWidth = stage.clientWidth || stageWidth;
+      if (columns && departmentColumns(stageWidth, owners) !== columns) onReflow();
+      else onFit();
+    });
+  });
+  observer.observe(stage.querySelector('.hcc-graph-ruler') || stage);
+  return () => {
+    disposed = true;
+    observer.disconnect();
+    if (frame !== null) cancelAnimationFrame(frame);
+  };
+}
+
 // Fixed owner lanes preserve reporting order while spending page height on readability.
 function layoutTree(shown, hierarchy) {
   // Entire owner branches reserve their own space. State updates never move nodes.
@@ -131,8 +164,7 @@ function layoutTree(shown, hierarchy) {
   const kids = id => sort((hierarchy.children.get(id) || []).filter(child => present.has(child)));
   const lead = hierarchyRoots(hierarchy).find(id => present.has(id) && isDefaultProfile(byId.get(id)));
   const owners = sort(shown.filter(agent => agent.id !== lead && (agent.parent === lead || !present.has(agent.parent))).map(agent => agent.id));
-  const available = typeof window === 'undefined' ? stageWidth : Math.min(stageWidth, window.innerWidth - 48);
-  const columns = Math.min(3, (available >= 720 ? 3 : available >= 500 ? 2 : 1), Math.max(1, owners.length));
+  const columns = departmentColumns(stageWidth, owners.length);
   const width = columns * 294 + 36;
   const coords = new Map();
   const folded = new Set(shown.filter(agent => agent.kind !== 'profile').map(agent => agent.id));
@@ -154,7 +186,7 @@ function layoutTree(shown, hierarchy) {
     rowTop = next + 24;
   }
   for (const agent of shown) if (!visited.has(agent.id)) rowTop = placeBranch(agent.id,width / 2,rowTop,0) + 32;
-  return {coords,folded,width,height: Math.max(HEIGHT,rowTop + 40)};
+  return {coords,folded,columns,owners:owners.length,width,height: Math.max(HEIGHT,rowTop + 40)};
 }
 
 export function treeWorld(shown, hierarchy = hierarchyOf({agents: shown})) {
@@ -207,9 +239,13 @@ function ageSeconds(value) {
 }
 
 const TRANSFER_WINDOW = 45000;
+function withinTransferWindow(record) {
+  const age = Date.now() - timestamp(record.at);
+  return Number.isFinite(age) && age >= 0 && age < TRANSFER_WINDOW;
+}
+
 function recentTransfer(edge) {
-  const age = Date.now() - timestamp(edge.at);
-  return edge.active !== false && Number.isFinite(age) && age >= 0 && age < TRANSFER_WINDOW;
+  return edge.active !== false && withinTransferWindow(edge);
 }
 
 function activityOf(agent) {
@@ -479,7 +515,21 @@ function departmentModel(ctx, f, hierarchy) {
   const kindOk = agent => !f.kind || (f.kind === 'profile' ? agent.kind === 'profile' : agent.kind !== 'profile');
   const ordered = hierarchyOrder(hierarchy).filter(agent => inventory.has(agent.id));
   const scope = ordered.filter(agent => kindOk(agent) && owns(agent.id) && (!f.board || boardMembers.has(agent.id)));
-  const seeds = scope.filter(agent => f.showHistory || agent.kind === 'profile' || isExecutor(agent));
+  // A result and its completed sender can arrive in the same snapshot. Keep the
+  // witnessed transfer's endpoints for its brief display window, independently of
+  // executor activity. Scope still applies to both ends; ancestry is added below.
+  const scopeIds = new Set(scope.map(agent => agent.id));
+  const transferEndpoints = new Set();
+  const signals = [
+    ...links.filter(link => recentTransfer(link) && !['configured','historical'].includes(linkKind(link.kind))),
+    ...events.filter(event => conversationKinds.has(event.kind) && withinTransferWindow(event)),
+  ];
+  for (const signal of signals) {
+    if (signal.from === signal.to || !scopeIds.has(signal.from) || !scopeIds.has(signal.to)) continue;
+    transferEndpoints.add(signal.from);
+    transferEndpoints.add(signal.to);
+  }
+  const seeds = scope.filter(agent => f.showHistory || agent.kind === 'profile' || isExecutor(agent) || transferEndpoints.has(agent.id));
   const shownIds = new Set(seeds.map(agent => agent.id));
   for (const agent of seeds) {
     let parent = agent.parent;
@@ -893,7 +943,7 @@ function mapSvg(model, coords, ctx, dims = {width: WIDTH, height: HEIGHT}, conne
     });
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const packets = reduced ? [] : model.events.filter(event => event.id && !animatedEvents.has(event.id) &&
-    Date.now() - timestamp(event.at) < 45000 && Date.now() >= timestamp(event.at) &&
+    withinTransferWindow(event) &&
     event.from !== event.to &&
     coords.has(event.from) && coords.has(event.to)).slice(0, 6);
   // A line the snapshot still marks as live also carries a packet along the curve that is
@@ -1269,7 +1319,7 @@ export function renderGraph(ctx) {
           ? t('Historical route. Arrow keys pan, Ctrl plus wheel zooms.', 'Архивный маршрут. Стрелки перемещают граф, Ctrl + колесо масштабирует.')
           : t('Interactive topology. Arrow keys pan, Ctrl plus wheel zooms.', 'Интерактивная топология. Стрелки перемещают граф, Ctrl + колесо масштабирует.')}">
           ${model.route && model.edges.length ? `<ul class="hcc-route-links" aria-label="${t('Recorded links', 'Связи в записи')}">${model.edges.map(edge => `<li>${esc(names.get(edge.from))} ${t('to', '→')} ${esc(names.get(edge.to))}</li>`).join('')}</ul>` : ''}
-          <div class="hcc-world" style="width:${dims.width}px;height:${dims.height}px">
+          <div class="hcc-world" data-graph-columns="${tree?.columns || 0}" data-graph-owners="${tree?.owners || 0}" style="width:${dims.width}px;height:${dims.height}px">
             ${mapSvg(model, coords, ctx, dims, connectors, activePairs, boxes)}
 
             ${model.shown.map((agent, index) => {
@@ -1436,8 +1486,14 @@ export function bindGraph(ctx) {
     paint();
   }
   if (f.zoom) paint(); else fit();
-  const observer = new ResizeObserver(() => { if (!f.zoom) { fitted = ''; fit(); } });
-  observer.observe(stage.querySelector('.hcc-graph-ruler') || stage);
+  const stopResize = observeGraphResize(stage, {
+    columns: Number(world.dataset.graphColumns) || 0,
+    owners: Number(world.dataset.graphOwners) || 0,
+    // Keep selection, explicit zoom and pan in their existing filter state. The
+    // persistent fullscreen shell also survives this ordinary content update.
+    onReflow: () => ctx.update(),
+    onFit: () => { if (!f.zoom) { fitted = ''; fit(); } },
+  });
   for (const packet of stage.querySelectorAll('[data-packet-index]')) animatedEvents.add(model.events[Number(packet.dataset.packetIndex)].id);
   for (const edge of model.edges) if (recentTransfer(edge)) animatedEvents.add(`edge:${edge.from}:${edge.to}:${edgeClass(model,edge)}:${edge.at}`);
   if (animatedEvents.size > 1500) {
@@ -1601,5 +1657,5 @@ export function bindGraph(ctx) {
     event.preventDefault();
     resizeTo((f.sideWidth || 288) + (event.key === 'ArrowLeft' ? 20 : -20));
   };
-  return () => observer.disconnect();
+  return stopResize;
 }

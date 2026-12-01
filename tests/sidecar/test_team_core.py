@@ -50,7 +50,9 @@ def test_profile_tokens_sum_visible_sessions(tmp_path):
 
 def test_derive_state_precedence():
     assert team.derive_state(has_active_session=True, log_age_s=None) == "working"
-    assert team.derive_state(log_age_s=30) == "working"
+    assert team.derive_state(log_age_s=30) == "idle"
+    assert team.derive_state(log_age_s=30, has_running_card=True) == "working"
+    assert team.derive_state(log_age_s=30, has_open_pi_job=True, has_blocked_card=True) == "waiting_pi"
     assert team.derive_state(log_age_s=9999, has_open_pi_job=True, has_blocked_card=True) == "waiting_pi"
     assert team.derive_state(log_age_s=9999, has_blocked_card=True, has_running_card=True) == "blocked"
     assert team.derive_state(log_age_s=9999, has_running_card=True) == "stalled"

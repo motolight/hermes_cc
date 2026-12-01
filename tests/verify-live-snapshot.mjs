@@ -21,7 +21,7 @@ globalThis.matchMedia = () => ({matches: false, addEventListener() {}, removeEve
 
 const {icon, esc, avatar, relTime, statusChip, safeHref} = await import(new URL('ui.js', web));
 const {renderView} = await import(new URL('views.js', web));
-const {renderGraph, placeAgents, renderTaskHistory, taskHistoryKey, treeWorld, cardBox, edgeEnds} = await import(new URL('graph.js', web));
+const {renderGraph, observeGraphResize, placeAgents, renderTaskHistory, taskHistoryKey, treeWorld, cardBox, edgeEnds} = await import(new URL('graph.js', web));
 const {readLive} = await import(new URL('live.js', web));
 const {demoData} = await import(new URL('demo.js', web));
 
@@ -652,6 +652,136 @@ heading('Department ownership, task identity, and transient signals');
   const emptyBoard=renderGraph(ctx);
   check('a board outside the snapshot remains selectable and honestly empty',canvasNodes(emptyBoard).size===0 && /hcc-dept-coverage[\s\S]*?<strong>0<\/strong> \/ 16/.test(emptyBoard));
 
+}
+
+heading('Completed transfer endpoints survive only their signal window');
+{
+  const realNow = Date.now;
+  const sentAt = realNow() - 1000;
+  let clock = sentAt + 1000;
+  Date.now = () => clock;
+  try {
+    const data = demoData();
+    const binding = {id:'alpha:result',board:'alpha',title:'Finished nested work',status:'done'};
+    data.agents = [
+      {id:'profile:default',profile:'default',name:'Lead',kind:'profile',status:'idle'},
+      {id:'profile:a',profile:'a',name:'Owner A',kind:'profile',parent:'profile:default',status:'idle',current_task:null},
+      {id:'profile:b',profile:'b',name:'Other owner B',kind:'profile',parent:'profile:default',status:'idle',current_task:null},
+      {id:'pi_job:finished',name:'Finished job',kind:'pi_job',parent:'profile:a',status:'completed',state:'completed',active:false,current_task:null,bound_task:binding},
+      {id:'subagent:finished',name:'Finished child',kind:'subagent',parent:'pi_job:finished',status:'completed',state:'completed',active:false,current_task:null,bound_task:binding},
+    ];
+    data.boards=[{slug:'alpha',name:'Alpha',total:1},{slug:'beta',name:'Beta',total:0}];
+    data.tasks=[{...binding,assignee:'a'}];
+    data.piAgents=[];data.piLinks=[];data.links=[];data.pi_jobs=[];data.edges=[];data.events=[];
+    // Delivered is a recorded event, not an executing child: active:false must stay false.
+    data.communications=[{id:'return:finished-child',channel:'communication',kind:'result',at:new Date(sentAt).toISOString(),active:false,
+      from:'pi',to:'pi',from_id:'subagent:finished',to_id:'pi_job:finished',board:'alpha',task:'alpha:result',title:'Child returned its result',body:'Finished result'}];
+    const ctx=context(data,'en');
+    const fresh=renderGraph(ctx);
+    check('fresh result retains both completed endpoints with history hidden',canvasNodes(fresh).has('subagent:finished') && canvasNodes(fresh).has('pi_job:finished') && !ctx.filters('graph').showHistory);
+    check('retained result endpoints keep their verified owner and Lead',canvasNodes(fresh).has('profile:a') && canvasNodes(fresh).has('profile:default'));
+    const child=/<article[^>]*data-graph-node-id="subagent:finished"[\s\S]*?<\/article>/.exec(fresh)?.[0] || '';
+    check('retaining a result sender never marks completed work active',child.includes('data-state="completed"') && child.includes('Completed') && fresh.includes('data-graph-active-count="0"'));
+    const reverse=/<g[^>]*data-graph-from="subagent:finished" data-graph-to="pi_job:finished"[\s\S]*?<\/g>/.exec(fresh)?.[0] || '';
+    const reversePath=/<path d="([^"]*)" class="kind-message"/.exec(reverse)?.[1];
+    const packetPath=/<circle[^>]*data-packet-index="0"[\s\S]*?<animateMotion path="([^"]*)"/.exec(fresh)?.[1];
+    check('the result packet follows the child-to-job directed line',Boolean(reversePath) && packetPath===reversePath);
+    clock=sentAt+44999;
+    check('completed endpoints persist up to the transfer TTL',canvasNodes(renderGraph(ctx)).has('subagent:finished'));
+    clock=sentAt+45000;
+    const expired=renderGraph(ctx);
+    check('at TTL expiry completed endpoints and reverse packet disappear',!canvasNodes(expired).has('subagent:finished') && !canvasNodes(expired).has('pi_job:finished') && !expired.includes('data-packet-index='));
+    ctx.filters('graph').showHistory=true;
+    const history=renderGraph(ctx);
+    check('expired completed endpoints remain accessible through history without replay',canvasNodes(history).has('subagent:finished') && canvasNodes(history).has('pi_job:finished') && !history.includes('data-packet-index='));
+    ctx.filters('graph').showHistory=false;
+    clock=sentAt-1;
+    check('future-dated results do not retain completed executors',!canvasNodes(renderGraph(ctx)).has('subagent:finished'));
+    clock=sentAt+1000;
+    Object.assign(ctx.filters('graph'),{board:'alpha',profile:'profile:a'});
+    const matching=renderGraph(ctx);
+    check('matching board and owner retain the result with ancestry only',[...canvasNodes(matching)].sort().join('|')==='pi_job:finished|profile:a|profile:default|subagent:finished');
+    ctx.filters('graph').board='beta';
+    check('a fresh result cannot override an unrelated board filter',canvasNodes(renderGraph(ctx)).size===0);
+    Object.assign(ctx.filters('graph'),{board:'alpha',profile:'profile:b'});
+    check('a fresh result cannot override an unrelated owner intersection',canvasNodes(renderGraph(ctx)).size===0);
+    Object.assign(ctx.filters('graph'),{board:'alpha',profile:'profile:a',kind:'profile'});
+    check('profile-only mode does not silently reintroduce completed executors',!canvasNodes(renderGraph(ctx)).has('subagent:finished') && !canvasNodes(renderGraph(ctx)).has('pi_job:finished'));
+    delete ctx.filters('graph').kind;
+    data.communications[0].from_id='subagent:unverified';
+    const unverified=renderGraph(ctx);
+    check('an unresolved result endpoint cannot retain the other completed endpoint',!canvasNodes(unverified).has('pi_job:finished') && !canvasNodes(unverified).has('subagent:unverified'));
+  } finally { Date.now=realNow; }
+}
+
+heading('Department resize reflows before the next snapshot');
+{
+  const keys=['window','ResizeObserver','requestAnimationFrame','cancelAnimationFrame'];
+  const previous=new Map(keys.map(key=>[key,{present:Object.hasOwn(globalThis,key),value:globalThis[key]}]));
+  const frames=new Map();
+  let frameId=0, observer, cleanup, inObserver=false, reflows=0, fits=0;
+  const stage={clientWidth:900,querySelector:()=>null};
+  globalThis.window={innerWidth:1440};
+  globalThis.ResizeObserver=class {
+    constructor(callback) { this.callback=callback; observer=this; }
+    observe() {}
+    disconnect() { this.disconnected=true; }
+  };
+  globalThis.requestAnimationFrame=callback=>{ const id=++frameId; frames.set(id,callback); return id; };
+  globalThis.cancelAnimationFrame=id=>frames.delete(id);
+  const flush=()=>{ const pending=[...frames.values()]; frames.clear(); pending.forEach(callback=>callback()); };
+  const notify=(width,viewport)=>{
+    stage.clientWidth=width; window.innerWidth=viewport;
+    inObserver=true;
+    try { observer.callback(); } finally { inObserver=false; }
+  };
+  try {
+    const data=demoData();
+    data.agents=Array.from({length:15},(_,i)=>({id:i ? `profile:r${i}` : 'profile:default',profile:i ? `r${i}` : 'default',name:`Staff ${i}`,kind:'profile',parent:i ? 'profile:default' : null,status:'idle'}));
+    data.links=[];data.piLinks=[];data.piAgents=[];data.edges=[];data.events=[];data.communications=[];data.tasks=[];data.pi_jobs=[];
+    const ctx=context(data,'en');
+    ctx.filters('graph').selected='profile:r3';
+    let html=renderGraph(ctx);
+    let reentered=false;
+    const mount=()=>{
+      cleanup?.();
+      const columns=Number(/data-graph-columns="(\d+)"/.exec(html)[1]);
+      const owners=Number(/data-graph-owners="(\d+)"/.exec(html)[1]);
+      cleanup=observeGraphResize(stage,{columns,owners,
+        onReflow:()=>{ reentered ||= inObserver; reflows+=1; html=renderGraph(ctx); mount(); },
+        onFit:()=>{ reentered ||= inObserver; if (!ctx.filters('graph').zoom) fits+=1; },
+      });
+    };
+    mount();
+    notify(900,1440);flush();
+    check('desktop starts with three owner columns',html.includes('data-graph-columns="3"'));
+    notify(302,390);
+    check('resize batches work outside ResizeObserver',reflows===0 && frames.size===1);
+    flush();
+    check('mobile gets one owner column on the next frame without polling',reflows===1 && html.includes('data-graph-columns="1"') && !reentered);
+    check('mobile width-fit keeps staff cards above 220px',246*Math.min(1,stage.clientWidth/treeWorld(data.agents).width)>220);
+    check('resize preserves the selected employee',ctx.filters('graph').selected==='profile:r3' && /class="hcc-dept-node [^"]*is-selected[^"]*"[^>]*data-graph-node-id="profile:r3"/.test(html));
+    Object.assign(ctx.filters('graph'),{zoom:1.6,x:-35,y:19});
+    const manual=JSON.stringify(ctx.filters('graph'));
+    const previousFits=fits;
+    notify(530,600);notify(570,640);notify(610,680);
+    check('successive width changes coalesce into one reflow frame',frames.size===1 && reflows===1);
+    flush();
+    check('manual zoom still permits immediate column reflow',reflows===2 && html.includes('data-graph-columns="2"'));
+    check('manual zoom, pan and selection survive reflow unchanged',JSON.stringify(ctx.filters('graph'))===manual && fits===previousFits);
+    notify(620,690);flush();
+    check('width changes inside one breakpoint do not rebuild the graph',reflows===2 && fits===previousFits);
+    notify(620,690);
+    check('duplicate observer delivery queues no recursive work',frames.size===0 && !reentered);
+    notify(900,1440);
+    cleanup();
+    check('unmount cancels a pending graph reflow',frames.size===0 && observer.disconnected===true);
+    // Restore the shared layout width for the subsequent real-snapshot geometry checks.
+    html=renderGraph(ctx);mount();notify(900,1440);flush();
+  } finally {
+    cleanup?.();
+    for (const [key,saved] of previous) { if (saved.present) globalThis[key]=saved.value; else delete globalThis[key]; }
+  }
 }
 
 // --- live snapshot ------------------------------------------------------------
